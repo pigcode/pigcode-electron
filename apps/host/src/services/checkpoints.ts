@@ -127,8 +127,12 @@ export const apply: CheckpointsPlugin = (ctx) => {
   const inflight = new Set<Promise<unknown>>()
 
   function track<T>(task: Promise<T>): Promise<T> {
-    inflight.add(task)
-    void task.finally(() => inflight.delete(task))
+    const settled = task.then(
+      () => undefined,
+      () => undefined,
+    )
+    inflight.add(settled)
+    void settled.then(() => inflight.delete(settled))
     return task
   }
 

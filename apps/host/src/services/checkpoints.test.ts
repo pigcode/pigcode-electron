@@ -183,4 +183,24 @@ describe("checkpoints service", () => {
     await rm(root, { recursive: true, force: true })
     roots.splice(roots.indexOf(root), 1)
   })
+
+  it("does not emit unhandled rejections when baseline capture fails", async () => {
+    const { ctx, thread, root } = await setupGitThread()
+    const rejections: unknown[] = []
+    const onRejection = (reason: unknown) => rejections.push(reason)
+    process.on("unhandledRejection", onRejection)
+    try {
+      // Trigger a rejection inside the tracked serialize() job (invalid git ref component)
+      await ctx.checkpoints.captureBaseline(
+        thread.id,
+        "../invalid-run",
+        root,
+        new AbortController().signal,
+      )
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(rejections).toEqual([])
+    } finally {
+      process.off("unhandledRejection", onRejection)
+    }
+  })
 })
