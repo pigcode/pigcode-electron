@@ -236,7 +236,6 @@ export const PROJECT_DRAG_TYPE = "application/x-pigcode-project"
 export function ProjectRow({
   project,
   open,
-  hostBadge,
   offline = false,
   rename,
   actions,
@@ -247,7 +246,6 @@ export function ProjectRow({
 }: {
   project: Project
   open: boolean
-  hostBadge?: ReactNode | undefined
   offline?: boolean | undefined
   rename: RenameHandlers | null
   actions: RowAction[]
@@ -288,7 +286,6 @@ export function ProjectRow({
         button={{ className: "proj", "aria-expanded": open, onClick: onToggle }}
         leading={folder}
         title={project.name}
-        meta={hostBadge}
         actions={
           offline ? undefined : (
             <Button

@@ -99,9 +99,12 @@ describe("Multi-host WorkspaceSidebar & Shell", () => {
     // Single project-first mode only: no "混排 / 按主机" mode toggle.
     expect(screen.queryByRole("button", { name: "混排" })).toBeNull()
     expect(screen.queryByRole("button", { name: "按主机" })).toBeNull()
-    // Remote-only projects display their host badges; local-only project stays uncluttered.
-    expect(screen.getAllByText("Home NAS").length).toBeGreaterThan(0)
-    expect(screen.getAllByTitle("Office GPU · 离线").length).toBeGreaterThan(0)
+    // Project rows stay host-neutral (no host badge or dot stack); host badges live on sessions underneath.
+    expect(document.querySelectorAll(".proj-row .host-chip")).toHaveLength(0)
+    expect(document.querySelectorAll(".proj-row .host-dot-stack")).toHaveLength(0)
+    expect(screen.queryByText("Home NAS")).toBeNull()
+    expect(screen.getAllByTitle("Office GPU · 离线")).toHaveLength(1)
+    expect(screen.getByText("本机")).toBeTruthy()
     expect(screen.queryByText("Studio Mac")).toBeNull()
 
     // Remote project context menu does not offer local macOS/Linux file manager reveal.
@@ -282,9 +285,10 @@ describe("Multi-host WorkspaceSidebar & Shell", () => {
       </LocaleProvider>,
     )
 
-    // Unified project-first sidebar collapses both checkouts into one project with workspaces underneath.
+    // Unified project-first sidebar collapses both checkouts into one clean host-neutral project row with workspaces underneath.
     expect(document.querySelectorAll(".proj-block")).toHaveLength(1)
-    expect(screen.getByLabelText("2 台主机")).toBeTruthy()
+    expect(document.querySelectorAll(".proj-row .host-chip")).toHaveLength(0)
+    expect(document.querySelectorAll(".proj-row .host-dot-stack")).toHaveLength(0)
     expect(screen.getByText("Local feature")).toBeTruthy()
     expect(screen.getByText("Remote build")).toBeTruthy()
     expect(screen.getByText("本机")).toBeTruthy()

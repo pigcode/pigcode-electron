@@ -463,6 +463,7 @@ export function Shell({
         paletteOpen={paletteOpen}
         onPaletteClose={() => setPaletteOpen(false)}
         hosts={hosts}
+        hostOfProject={hostOfProject}
         targetHostId={dialogHostId}
         initialProjectName={dialogInitialName}
         onOpenAddHost={onOpenAddHost}

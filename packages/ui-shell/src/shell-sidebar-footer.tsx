@@ -77,6 +77,7 @@ export function ShellOverlays({
   paletteOpen,
   onPaletteClose,
   hosts,
+  hostOfProject,
   targetHostId,
   initialProjectName,
   onOpenAddHost,
@@ -93,6 +94,7 @@ export function ShellOverlays({
   paletteOpen: boolean
   onPaletteClose: () => void
   hosts?: readonly HostSummary[] | undefined
+  hostOfProject?: Readonly<Record<string, HostSummary>> | undefined
   targetHostId?: string | undefined
   initialProjectName?: string | undefined
   onOpenAddHost?: (() => void) | undefined
@@ -121,6 +123,7 @@ export function ShellOverlays({
         onClose={onPaletteClose}
         projects={projects}
         threads={threads}
+        hostOfProject={hostOfProject}
         activeThreadId={activeThreadId}
         onNewThread={(projectId) => onNewThread(projectId)}
         onOpenThread={onOpenThread}

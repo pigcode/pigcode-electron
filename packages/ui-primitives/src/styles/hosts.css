@@ -55,14 +55,6 @@
   opacity: 0.55;
 }
 
-/* 多主机同名逻辑项目的迷你色点组 */
-.host-dot-stack {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  flex: none;
-}
-
 /* 主机下拉选择器（chip / field / sidebar 三种形态 + Orca 菜单行） */
 .menu-popup.host-picker-menu {
   min-width: var(--host-picker-menu-w);

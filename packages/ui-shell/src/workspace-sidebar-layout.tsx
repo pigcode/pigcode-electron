@@ -1,14 +1,7 @@
 /** 工作区侧栏的项目优先跨主机归并、拖拽判定与顶部固定导航组件。 */
 import type { DragEvent } from "react"
 import { HOST_LOCAL_ID, type HostSummary, type Project, type Thread } from "@pigcode/contracts"
-import {
-  HostBadge,
-  HostDot,
-  ListRow,
-  formatShortcut,
-  hostDisplayName,
-  useLocale,
-} from "@pigcode/ui-primitives"
+import { ListRow, formatShortcut, useLocale } from "@pigcode/ui-primitives"
 import { Icon } from "./icon"
 import { PROJECT_DRAG_TYPE } from "./sidebar-rows"
 
@@ -102,6 +95,7 @@ export interface CollapsedMixedWorkspace {
   projects: Project[]
   threads: Thread[]
   hostsByProjectId: Record<string, HostSummary[]>
+  membersByProjectId: Record<string, Project[]>
 }
 
 /**
@@ -153,10 +147,12 @@ export function collapseMixedProjects(
 
   const canonical = new Map<string, string>()
   const hostsByProjectId: Record<string, HostSummary[]> = {}
+  const membersByProjectId: Record<string, Project[]> = {}
   const mergedProjects: Project[] = []
   for (const group of ordered) {
     mergedProjects.push(group.rep)
     hostsByProjectId[group.rep.id] = group.hosts
+    membersByProjectId[group.rep.id] = group.members
     for (const member of group.members) canonical.set(member.id, group.rep.id)
   }
 
@@ -165,38 +161,5 @@ export function collapseMixedProjects(
     return target && target !== thread.projectId ? { ...thread, projectId: target } : thread
   })
 
-  return { projects: mergedProjects, threads: mergedThreads, hostsByProjectId }
-}
-
-/**
- * 项目行右侧的主机标识：
- * - 多主机共有的逻辑项目：显示迷你色点组（悬停列出全部主机）；
- * - 仅存在于远端主机的项目：显示静谧主机胶囊；
- * - 仅存在于本机的项目：保持项目行整洁，不叠加多余徽标。
- */
-export function ProjectHostIndicator({
-  hosts,
-  fallbackHost,
-}: {
-  hosts?: readonly HostSummary[] | undefined
-  fallbackHost?: HostSummary | undefined
-}) {
-  const { t } = useLocale()
-  if (hosts && hosts.length >= 2) {
-    const label = hosts.map((item) => hostDisplayName(item, t("hosts.localTag"))).join(" · ")
-    return (
-      <span
-        className="host-dot-stack"
-        title={label}
-        aria-label={t("hosts.multiHostCount").replace("{count}", String(hosts.length))}
-      >
-        {hosts.map((item) => (
-          <HostDot key={item.id} color={item.badgeColor} offline={item.status !== "connected"} />
-        ))}
-      </span>
-    )
-  }
-  const single = hosts?.[0] ?? fallbackHost
-  if (!single || single.id === HOST_LOCAL_ID) return null
-  return <HostBadge host={single} />
+  return { projects: mergedProjects, threads: mergedThreads, hostsByProjectId, membersByProjectId }
 }

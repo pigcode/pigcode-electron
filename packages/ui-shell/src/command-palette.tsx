@@ -1,9 +1,10 @@
 /** 命令面板：命令来自 Command 扩展点，后面接会话切换与项目。 */
 import { useEffect, useMemo, useRef, useState } from "react"
-import type { Project, Thread } from "@pigcode/contracts"
+import type { HostSummary, Project, Thread } from "@pigcode/contracts"
 import { contributionText, useContributions } from "@pigcode/client-runtime"
 import { EmptyState, ListRow, SearchField, formatShortcut, useLocale } from "@pigcode/ui-primitives"
 import { Icon, hasIcon } from "./icon"
+import { collapseMixedProjects } from "./workspace-sidebar-layout"
 
 /** 命令面板中的一条可执行项。 */
 export interface PaletteItem {
@@ -25,6 +26,7 @@ export interface CommandPaletteProps {
   onClose: () => void
   threads: Thread[]
   projects: Project[]
+  hostOfProject?: Readonly<Record<string, HostSummary>> | undefined
   activeThreadId: string | null
   /** 进入新会话草稿；从「项目」组选的项目作为草稿的项目。 */
   onNewThread: (projectId?: string) => void
@@ -59,9 +61,12 @@ export function CommandPalette(props: CommandPaletteProps) {
   )
 
   const items = useMemo<PaletteItem[]>(() => {
-    // 与侧栏一致：已归档的会话和已从侧栏移除的项目里的会话都不列出。
-    const known = new Set(props.projects.map((project) => project.id))
-    const threads = props.threads
+    // 与侧栏一致：多主机同名逻辑项目归并去重；已归档和已移除项目里的会话不列出。
+    const collapsed = props.hostOfProject
+      ? collapseMixedProjects(props.projects, props.threads, props.hostOfProject)
+      : { projects: props.projects, threads: props.threads, membersByProjectId: undefined }
+    const known = new Set(collapsed.projects.map((project) => project.id))
+    const threads = collapsed.threads
       .filter((thread) => thread.archivedAt === null && known.has(thread.projectId))
       .map((thread) => ({
         id: `thread-${thread.id}`,
@@ -72,15 +77,18 @@ export function CommandPalette(props: CommandPaletteProps) {
         keywords: `${thread.title} ${thread.defaultAgentId}`,
         run: () => props.onOpenThread(thread.id),
       }))
-    const projects = props.projects.map((project) => ({
-      id: `project-${project.id}`,
-      group: "projects" as const,
-      label: project.name,
-      hint: project.rootPath,
-      icon: "folder",
-      keywords: `${project.name} ${project.rootPath}`,
-      run: () => props.onNewThread(project.id),
-    }))
+    const projects = collapsed.projects.map((project) => {
+      const members = collapsed.membersByProjectId?.[project.id] ?? [project]
+      return {
+        id: `project-${project.id}`,
+        group: "projects" as const,
+        label: project.name,
+        ...(members.length === 1 ? { hint: project.rootPath } : {}),
+        icon: "folder",
+        keywords: `${project.name} ${members.map((item) => item.rootPath).join(" ")}`,
+        run: () => props.onNewThread(project.id),
+      }
+    })
     return [...actions, ...threads, ...projects]
   }, [actions, props, t])
 

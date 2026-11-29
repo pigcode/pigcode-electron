@@ -203,18 +203,11 @@
 .proj-row {
   margin-bottom: var(--space-1);
 }
-.proj-row > .list-row-meta {
-  transition: opacity var(--t-fast);
-}
 .proj-row > .list-row-actions {
   position: absolute;
   right: var(--space-3);
   top: 50%;
   transform: translateY(-50%);
-}
-.proj-row:hover > .list-row-meta,
-.proj-row:has(:focus-visible) > .list-row-meta {
-  opacity: 0;
 }
 .proj-row .list-row-title {
   color: var(--fg);

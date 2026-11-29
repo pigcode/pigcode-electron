@@ -37,7 +37,6 @@ import type { ThreadStatus } from "./thread-status"
 import { useThreadShortcuts } from "./thread-shortcuts"
 import { useToast } from "./toast"
 import {
-  ProjectHostIndicator,
   WorkspaceSidebarHead,
   collapseMixedProjects,
   projectDropTargetProps,
@@ -404,21 +403,12 @@ export function WorkspaceSidebar({
           pHosts && pHosts.length > 0
             ? pHosts.every((item) => item.status !== "connected")
             : Boolean(pHost && pHost.status !== "connected")
-        const showProjectIndicator =
-          multiHost &&
-          ((pHosts && pHosts.length >= 2) ||
-            Boolean((pHosts?.[0] ?? pHost) && (pHosts?.[0] ?? pHost)?.id !== HOST_LOCAL_ID))
         return (
           <div key={project.id} className="proj-block" {...dropTarget(project.id)}>
             <ProjectRow
               project={project}
               open={open}
               offline={pOffline}
-              hostBadge={
-                showProjectIndicator ? (
-                  <ProjectHostIndicator hosts={pHosts} fallbackHost={pHost} />
-                ) : undefined
-              }
               rename={renameFor(project.id, (name) => onRenameProject?.(project.id, name))}
               actions={projectActions(project)}
               onToggle={() => onToggleProject(project.id, !open)}

@@ -193,4 +193,61 @@ describe("CommandPalette", () => {
     expect(labels.some((label) => label.includes("Thread b"))).toBe(false)
     expect(labels.some((label) => label.includes("Thread c"))).toBe(false)
   })
+
+  it("collapses same-named multi-host projects into one logical project entry searchable by any bound path", async () => {
+    const user = userEvent.setup()
+    const onNewThread = vi.fn()
+    const localHost = {
+      id: "local",
+      name: "Mac",
+      hostKey: "L".repeat(43),
+      kind: "local" as const,
+      badgeColor: "blue" as const,
+      status: "connected" as const,
+      channel: "local" as const,
+      latencyMs: 0,
+      lanAddresses: [],
+      relayAddress: null,
+      lastConnectedAt: 1000,
+      lastError: null,
+    }
+    const remoteHost = {
+      ...localHost,
+      id: "nas-1",
+      name: "Linux NAS",
+      hostKey: "N".repeat(43),
+      kind: "headless" as const,
+      badgeColor: "green" as const,
+      channel: "lan" as const,
+    }
+    renderPalette(
+      {
+        onNewThread,
+        projects: [
+          {
+            id: "p-local",
+            name: "pigcode",
+            rootPath: "/Users/dev/pigcode",
+            createdAt: "2026-10-20T00:00:00.000Z",
+          },
+          {
+            id: "p-remote",
+            name: "Pigcode",
+            rootPath: "/srv/code/pigcode",
+            createdAt: "2026-10-20T00:00:00.000Z",
+          },
+        ],
+        hostOfProject: { "p-local": localHost, "p-remote": remoteHost },
+      },
+      [],
+    )
+
+    const options = screen.getAllByRole("option")
+    expect(options).toHaveLength(1)
+    expect(options[0]?.textContent).toBe("pigcode")
+
+    await user.type(screen.getByLabelText("搜索或输入命令"), "/srv/code")
+    await user.click(screen.getByRole("option", { name: "pigcode" }))
+    expect(onNewThread).toHaveBeenCalledWith("p-local")
+  })
 })

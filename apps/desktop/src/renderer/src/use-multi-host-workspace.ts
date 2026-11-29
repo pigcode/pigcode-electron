@@ -1,6 +1,11 @@
 /** 计算多主机混排项目/会话归属与合并运行态的 Hook。 */
 import { useMemo } from "react"
-import type { HostPool, HostPoolSnapshot, HostSlot } from "@pigcode/client-runtime"
+import {
+  normalizeLogicalProjectKey,
+  type HostPool,
+  type HostPoolSnapshot,
+  type HostSlot,
+} from "@pigcode/client-runtime"
 import type { HostSummary } from "@pigcode/contracts"
 import { mergeChildStatus } from "./thread-status"
 import {
@@ -81,19 +86,47 @@ export function buildHostWorkspaceHandlers({
       }
     },
     onRenameProject: (projectId: string, name: string) => {
-      const target = pool.slot(hostOfProject[projectId]?.id ?? activeSlot.id)
-      void renameProject(target.connection, target.store, projectId, name).catch(
-        onSlotError(target.store),
-      )
+      const targets = resolveLogicalProjectTargets(pool, hostOfProject, activeSlot.id, projectId)
+      for (const { hostId, id } of targets) {
+        const target = pool.slot(hostId)
+        void renameProject(target.connection, target.store, id, name).catch(
+          onSlotError(target.store),
+        )
+      }
     },
     onRemoveProject: (projectId: string) => {
-      const target = pool.slot(hostOfProject[projectId]?.id ?? activeSlot.id)
-      void removeProject(target.connection, target.store, projectId).then(
-        (nextId) => routeNextThread(target.id, nextId),
-        onSlotError(target.store),
-      )
+      const targets = resolveLogicalProjectTargets(pool, hostOfProject, activeSlot.id, projectId)
+      for (const { hostId, id } of targets) {
+        const target = pool.slot(hostId)
+        void removeProject(target.connection, target.store, id).then(
+          (nextId) => routeNextThread(target.id, nextId),
+          onSlotError(target.store),
+        )
+      }
     },
   }
+}
+
+function resolveLogicalProjectTargets(
+  pool: HostPool,
+  hostOfProject: Readonly<Record<string, HostSummary>>,
+  fallbackHostId: string,
+  projectId: string,
+): Array<{ hostId: string; id: string }> {
+  const all = pool.mixedProjects()
+  const seed = all.find((entry) => entry.project.id === projectId)
+  if (seed) {
+    const key = normalizeLogicalProjectKey(seed.project.name)
+    const matched = all
+      .filter(
+        (entry) =>
+          entry.host.status === "connected" &&
+          normalizeLogicalProjectKey(entry.project.name) === key,
+      )
+      .map((entry) => ({ hostId: entry.host.id, id: entry.project.id }))
+    if (matched.length > 0) return matched
+  }
+  return [{ hostId: hostOfProject[projectId]?.id ?? fallbackHostId, id: projectId }]
 }
 
 export function useMultiHostWorkspace(pool: HostPool, poolSnap: HostPoolSnapshot) {

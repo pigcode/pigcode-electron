@@ -274,7 +274,8 @@ test("connects desktop to real headless host end-to-end across Orca workspace an
     const sidebar = page.locator(".sidebar")
     const projBlock = sidebar.locator(".proj-block").filter({ hasText: projectName })
     await expect(projBlock).toHaveCount(1)
-    await expect(projBlock.locator(".proj-row .host-dot-stack")).toBeVisible()
+    await expect(projBlock.locator(".proj-row .host-chip")).toHaveCount(0)
+    await expect(projBlock.locator(".proj-row .host-dot-stack")).toHaveCount(0)
     await expect(sidebar.getByRole("button", { name: "按主机", exact: true })).toHaveCount(0)
 
     // 5. 草稿切换主机时，目录、分支、worktree 和 Agent 都随绑定变化。
