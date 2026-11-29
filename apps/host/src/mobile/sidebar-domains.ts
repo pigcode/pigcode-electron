@@ -1,6 +1,7 @@
 /** 手机端 RPC 子域路由器：组装并按协商特性分发各业务域处理器，统一管理其生命周期关闭。 */
 import type { HostTransport } from "@pigcode/client-runtime/transport"
 import {
+  MOBILE_HOSTS_PROXY_FEATURE,
   mobileCommandMethods,
   mobileDraftMethods,
   mobileReceiptParams,
@@ -24,7 +25,9 @@ import { MobileComposerCommands, mobileComposerRequests } from "./composer-comma
 import { MobileComputerSummary, mobileSummaryRequests } from "./computer-summary"
 import { MobileDraftCommands, mobileDraftRequests } from "./draft-commands"
 import { MobileMentionCommands, mobileMentionRequests } from "./mentions"
+import type { PeerMobileProxySession } from "./local-host-proxy-router"
 import type { MobileDeviceAccess } from "./mobile-device-access"
+import { dispatchMultiHostSummary } from "./multi-host-summary"
 import { fingerprint, pairedDeviceId } from "./paired-devices"
 import { MobilePreview, mobilePreviewRequests } from "./preview"
 import { MobilePluginManage, mobilePluginRequests } from "./plugin-manage"
@@ -48,6 +51,7 @@ export interface MobileSession {
   computerName: string
   deviceKey: string
   access?: MobileDeviceAccess | undefined
+  hostProxy?: PeerMobileProxySession | undefined
   features: readonly string[]
   relayRevision(): string | undefined
   configureReminders?(settings: MobileReminderSettings): Promise<boolean>
@@ -173,7 +177,11 @@ export class MobileDomainRouter {
     this.timeline.close()
   }
 
-  dispatch(request: RpcRequest, onReply: (callback: () => void) => void): unknown {
+  dispatch(
+    request: RpcRequest,
+    onReply: (callback: () => void) => void,
+    localOnly = false,
+  ): unknown {
     if (
       request.method === mobileReminderMethods.configure &&
       this.session.features.includes("reminders.apns") &&
@@ -276,6 +284,13 @@ export class MobileDomainRouter {
       this.session.features.includes("computer.summary") &&
       mobileSummaryRequests.has(request.method)
     ) {
+      if (
+        !localOnly &&
+        this.session.features.includes(MOBILE_HOSTS_PROXY_FEATURE) &&
+        this.session.hostProxy
+      ) {
+        return dispatchMultiHostSummary(this.computerSummary, this.session.hostProxy, request)
+      }
       return this.computerSummary.dispatch(request)
     }
 

@@ -4,6 +4,7 @@ import {
   resolveHostRuntimeRoot,
   type BootstrappedHost,
 } from "./kernel/bootstrap"
+import type { MobileConnections } from "./mobile/connections"
 import { MessagePortTransport, type HostMessagePort } from "./rpc/message-port-transport"
 import { PageTransport } from "./rpc/page-transport"
 import { RpcServer } from "./rpc/server"
@@ -31,6 +32,8 @@ if (!parentPort) {
 
 /** 已经引导完成的 Host 实例；退出时通过 dispose() 运行清理。 */
 let host: BootstrappedHost | undefined
+/** 内核引导期间已构造好的 MobileConnections，用于同步挂载桥接端口与电源状态。 */
+let activeMobile: MobileConnections | undefined
 let bootstrapping: Promise<void> | undefined
 let stopPromise: Promise<void> | undefined
 let stopReason: "exited" | "restarting" | undefined
@@ -42,6 +45,8 @@ const page = new PageTransport()
 let rpc: RpcServer | undefined
 /** Host 还在启动时送来的页面连接。 */
 let waitingPage: HostMessagePort | undefined
+/** Host 还在启动时送来的远程主机多主机代理桥接端口。 */
+let waitingRemoteHostsBridge: HostMessagePort | undefined
 
 /** 接上页面的新连接，释放旧页面的订阅。 */
 function servePage(port: HostMessagePort): void {
@@ -52,6 +57,24 @@ function servePage(port: HostMessagePort): void {
   }
   rpc.releasePage()
   page.attach(new MessagePortTransport(port))
+}
+
+/** 接上远程主机代理桥接端口；若 MobileConnections 尚未构造则先暂存并关闭过期端口。 */
+function serveRemoteHostsBridge(port: HostMessagePort): void {
+  const target = host?.mobile ?? activeMobile
+  if (!target) {
+    waitingRemoteHostsBridge?.close()
+    waitingRemoteHostsBridge = port
+    return
+  }
+  target.attachRemoteHostsBridge(port)
+}
+
+function clearWaitingPorts(): void {
+  waitingPage?.close()
+  waitingPage = undefined
+  waitingRemoteHostsBridge?.close()
+  waitingRemoteHostsBridge = undefined
 }
 
 function closeEventPorts(ports: readonly HostMessagePort[]): void {
@@ -70,12 +93,19 @@ parentPort.on("message", (event) => {
   }
   if (event.data?.type === "power" && typeof event.data.suspended === "boolean") {
     suspended = event.data.suspended
-    host?.mobile.setSuspended(suspended)
+    ;(host?.mobile ?? activeMobile)?.setSuspended(suspended)
     return
   }
   if (event.data?.type === "page") {
-    const port = event.ports[0]
+    const [port, ...extra] = event.ports
+    closeEventPorts(extra)
     if (port) servePage(port)
+    return
+  }
+  if (event.data?.type === "remote-hosts-bridge") {
+    const [port, ...extra] = event.ports
+    closeEventPorts(extra)
+    if (port) serveRemoteHostsBridge(port)
     return
   }
   if (event.data?.type !== "ports" || bootstrapping) {
@@ -87,10 +117,10 @@ parentPort.on("message", (event) => {
     // 启动失败要留下原因再退出；静默的未处理拒绝无从排查。原因同时交给 main：连续失败时 main 停止重启，
     // 把它显示在错误对话框里。稍等一下再退出，让这条消息送到 main。
     console.error("[host] bootstrap failed:", error)
+    activeMobile = undefined
     rpc?.stop()
     rpc = undefined
-    waitingPage?.close()
-    waitingPage = undefined
+    clearWaitingPorts()
     await host?.dispose().catch(() => undefined)
     if (stopPromise) return
     const message = error instanceof Error ? error.message : String(error)
@@ -105,8 +135,8 @@ async function shutdown(reason: "exited" | "restarting"): Promise<void> {
   stopPromise ??= (async () => {
     try {
       await bootstrapping?.catch(() => undefined)
-      waitingPage?.close()
-      waitingPage = undefined
+      activeMobile = undefined
+      clearWaitingPorts()
       rpc?.stop()
       rpc = undefined
       await host?.dispose(reason)
@@ -132,16 +162,32 @@ async function bootstrap(event: ParentPortMessageEvent): Promise<void> {
     ...(control
       ? { onReminder: (reminder) => control.postMessage({ type: "host.reminder", reminder }) }
       : {}),
+    onMobileReady: (mobile) => {
+      if (stopPromise) return
+      activeMobile = mobile
+      mobile.setSuspended(suspended)
+      if (waitingRemoteHostsBridge) {
+        const port = waitingRemoteHostsBridge
+        waitingRemoteHostsBridge = undefined
+        mobile.attachRemoteHostsBridge(port)
+      }
+    },
   })
   if (stopPromise) {
-    waitingPage?.close()
-    waitingPage = undefined
+    activeMobile = undefined
+    clearWaitingPorts()
     await bootstrapped.dispose(stopReason).catch(() => undefined)
     return
   }
 
   host = bootstrapped
+  activeMobile = bootstrapped.mobile
   bootstrapped.mobile.setSuspended(suspended)
+  if (waitingRemoteHostsBridge) {
+    const port = waitingRemoteHostsBridge
+    waitingRemoteHostsBridge = undefined
+    bootstrapped.mobile.attachRemoteHostsBridge(port)
+  }
 
   const { ctx, feed } = bootstrapped
   if (control) {

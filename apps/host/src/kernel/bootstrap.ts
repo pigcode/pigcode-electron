@@ -34,6 +34,8 @@ export interface BootstrapHostOptions {
   runtimeRoot?: string | undefined
   lanPort?: MobileConnectionsOptions["lanPort"] | undefined
   onReminder?: ((reminder: HostReminder) => void) | undefined
+  /** `MobileConnections` 构造后同步触发，用于在定时任务与控制通道启动前挂载桥接端口或电源状态。 */
+  onMobileReady?: ((mobile: MobileConnections) => void) | undefined
 }
 
 /** 已完成引导的 Host 内核实例与幂等释放入口。 */
@@ -91,6 +93,7 @@ export async function bootstrapHostKernel(
     runtimeRoot = resolveHostRuntimeRoot(),
     lanPort = DEFAULT_LAN_PORT,
     onReminder,
+    onMobileReady,
   } = options
 
   const resolvedProfileDir = resolve(profileDir)
@@ -181,6 +184,7 @@ export async function bootstrapHostKernel(
       mobile.dispose()
     }
     ctx.effect(() => disposeMobile)
+    onMobileReady?.(mobile)
 
     // 装好提醒订阅后再恢复定时任务，过期任务也使用相同的提醒事件。
     await ctx.get("schedules")?.start()

@@ -12,12 +12,27 @@ import {
   type Peer,
   type PeerHostContext,
 } from "./connections-peer"
+import type { LocalHostMobileProxyBridge } from "./local-host-proxy-router"
 import { FrameAssembler, MOBILE_MAX_MESSAGE_BYTES } from "./mobile-frames"
 import type { NoiseKeyPair } from "./noise"
 import type { PairedDevices } from "./paired-devices"
 import type { DesktopAttempt, MobileAttempt } from "./pairing-attempt"
 import type { MobilePushReminders } from "./push-reminders"
-import { deviceRevokedNotice, tellRevokedDevice } from "./revocation"
+import { deviceRevokedNotice, revokeDeviceWork, tellRevokedDevice } from "./revocation"
+
+/** 收集指定角色且已进入 ready 状态的在线 Peer 公钥集合。 */
+export function collectConnectedKeys(
+  peers: ReadonlyMap<number, Peer>,
+  role: "mobile" | "desktop",
+): Set<string> {
+  const connected = new Set<string>()
+  for (const peer of peers.values()) {
+    if (peer.phase === "ready" && peer.role === role && peer.device) {
+      connected.add(peer.device.publicKey)
+    }
+  }
+  return connected
+}
 
 /** 清理并断开绑定到指定配对尝试的挂起 Peer。 */
 export function releaseAttemptPeers(
@@ -54,6 +69,40 @@ export function disconnectRevokedPeers(opts: {
     opts.dropPeer(session, true)
   }
   return cancelAttempt
+}
+
+/** 按角色撤销已配对设备：移出持久化列表、断开关联 Peer、清理该设备在途工作并返回最新视图。 */
+export function revokePairedDevice<TView>(opts: {
+  ctx: Context
+  devices: PairedDevices
+  peers: ReadonlyMap<number, Peer>
+  role: "mobile" | "desktop"
+  deviceId: string
+  mobileAttempt: MobileAttempt | undefined
+  desktopAttempt: DesktopAttempt | undefined
+  hasNoActiveGrantOrAttempt: () => boolean
+  dropPeer: (session: number, close: boolean) => void
+  onCancelledOrEmpty: () => void
+  viewFor: () => TView
+}): { status: "missing-device" | "storage-unavailable" | "revoked"; pairing: TView } {
+  const device = opts.devices.findById(opts.deviceId, opts.role)
+  if (!device) return { status: "missing-device", pairing: opts.viewFor() }
+  try {
+    opts.devices.remove(device)
+  } catch {
+    return { status: "storage-unavailable", pairing: opts.viewFor() }
+  }
+  const cancelAttempt = disconnectRevokedPeers({
+    peers: opts.peers,
+    publicKey: device.publicKey,
+    mobileAttempt: opts.mobileAttempt,
+    desktopAttempt: opts.desktopAttempt,
+    forceNotice: opts.role === "desktop",
+    dropPeer: opts.dropPeer,
+  })
+  if (opts.hasNoActiveGrantOrAttempt() || cancelAttempt) opts.onCancelledOrEmpty()
+  revokeDeviceWork(opts.ctx, device.publicKey)
+  return { status: "revoked", pairing: opts.viewFor() }
 }
 
 export function approvePeerCandidate<TView>(opts: {
@@ -105,6 +154,7 @@ export function createPeerHostContext(opts: {
   devices: PairedDevices
   relay: RelaySettings
   push: MobilePushReminders
+  remoteHostsBridge?: LocalHostMobileProxyBridge | undefined
   hostName: () => string
   now: () => number
   currentMobileAttempt: () => MobileAttempt | undefined

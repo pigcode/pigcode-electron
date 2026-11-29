@@ -2,6 +2,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto"
 import {
   DESKTOP_MOBILE_PROXY_FEATURE,
   DESKTOP_RPC_MAX_BYTES,
+  MOBILE_HOSTS_PROXY_FEATURE,
   desktopHelloSchema,
   desktopPlatformSchema,
   desktopProtocolVersion,
@@ -19,9 +20,10 @@ import { subscribeHostReminders } from "../rpc/host-reminders"
 import type { ThreadFeed } from "../rpc/thread-feed"
 import type { RelaySettings } from "../services/relay-settings"
 import { DesktopMobileProxyHost } from "./desktop-mobile-proxy"
+import type { LocalHostMobileProxyBridge } from "./local-host-proxy-router"
 import { FrameAssembler, MOBILE_MAX_MESSAGE_BYTES, mobileFrames } from "./mobile-frames"
 import { acceptNoise, type NoiseKeyPair, type NoiseSession } from "./noise"
-import { deviceRoleOf, type PairedDevices } from "./paired-devices"
+import { deviceRoleOf, pairedDeviceId, type PairedDevices } from "./paired-devices"
 import type { Attempt, DesktopAttempt, MobileAttempt } from "./pairing-attempt"
 import type { MobilePushReminders } from "./push-reminders"
 import { denyUnpairedDevice } from "./revocation"
@@ -57,6 +59,7 @@ export interface PeerHostContext {
   devices: PairedDevices
   relay: RelaySettings
   push: MobilePushReminders
+  remoteHostsBridge?: LocalHostMobileProxyBridge | undefined
   computerName: () => string
   now: () => number
   currentMobileAttempt: () => MobileAttempt | undefined
@@ -301,10 +304,24 @@ export function negotiatePeer(
     host.dropPeer(session, true)
     return
   }
-  const features = mobileFeatures.filter((feature) => hello.features.includes(feature))
+  const canProxyHosts = host.remoteHostsBridge?.attached === true
+  const features = mobileFeatures.filter(
+    (feature) =>
+      hello.features.includes(feature) && (feature !== MOBILE_HOSTS_PROXY_FEATURE || canProxyHosts),
+  )
   peer.revocationNotice = features.includes("connection.revocation")
   peer.device = { ...device, lastConnectedAt: host.now() }
   host.devices.save(peer.device)
+  const sendToPeer = (out: unknown) => sendPeerMessage(peer, out)
+  const hostProxy =
+    features.includes(MOBILE_HOSTS_PROXY_FEATURE) && host.remoteHostsBridge
+      ? host.remoteHostsBridge.createPeerSession({
+          deviceId: pairedDeviceId(device.publicKey),
+          deviceName: device.name,
+          features,
+          sendNotification: sendToPeer,
+        })
+      : undefined
   peer.rpc = serveMobileSidebar(
     host.ctx,
     host.feed,
@@ -313,11 +330,12 @@ export function negotiatePeer(
       computerKey: identity.publicKey,
       computerName: hostName,
       deviceKey: device.publicKey,
+      ...(hostProxy ? { hostProxy } : {}),
       features,
       relayRevision: () => host.relay.revision,
       configureReminders: (settings) => host.push.report(device.publicKey, settings),
     },
-    (out) => sendPeerMessage(peer, out),
+    sendToPeer,
   )
   peer.phase = "ready"
   clearTimeout(peer.timer)

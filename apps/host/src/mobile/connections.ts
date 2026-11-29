@@ -12,14 +12,16 @@ import type { RelayCredentialCipher, RelaySettings } from "../services/relay-set
 import { loadComputerIdentity } from "./computer-identity"
 import {
   approvePeerCandidate,
+  collectConnectedKeys,
   createPeerHostContext,
-  disconnectRevokedPeers,
   dispatchPeerCiphertext,
   releaseAttemptPeers,
+  revokePairedDevice,
 } from "./connections-dispatch"
 import { type Peer } from "./connections-peer"
 import { HostTransportController } from "./connections-transport"
 import type { LanServer } from "./lan-server"
+import { LocalHostMobileProxyBridge, type BridgePortLike } from "./local-host-proxy-router"
 import type { NoiseKeyPair } from "./noise"
 import { PairedDevices } from "./paired-devices"
 import {
@@ -32,7 +34,6 @@ import {
   type MobileAttempt,
 } from "./pairing-attempt"
 import { MobilePushReminders } from "./push-reminders"
-import { revokeDeviceWork } from "./revocation"
 
 type MobileStatus = MobilePairingView["status"]
 type DesktopStatus = DesktopPairingView["status"]
@@ -56,6 +57,7 @@ export class MobileConnections {
   private peers = new Map<number, Peer>()
   readonly devices: PairedDevices
   private readonly push: MobilePushReminders
+  private readonly remoteHostsBridge: LocalHostMobileProxyBridge
   private readonly transports: HostTransportController
   private readonly now: () => number
   private status: MobileStatus = "idle"
@@ -85,6 +87,10 @@ export class MobileConnections {
       cipher,
       () => this.transports.relayConnection,
     )
+    this.remoteHostsBridge = new LocalHostMobileProxyBridge({
+      localHostName: () => this.hostName(),
+      onRemoteReminder: (hostId, reminder) => this.push.forwardRemoteReminder(hostId, reminder),
+    })
     this.transports = new HostTransportController({
       relay,
       push: this.push,
@@ -150,7 +156,7 @@ export class MobileConnections {
 
   view(): MobilePairingView {
     this.expire()
-    const connected = this.connectedKeysFor("mobile")
+    const connected = collectConnectedKeys(this.peers, "mobile")
     return {
       status: this.status,
       attempt: pairingAttemptView(this.attempt),
@@ -160,7 +166,7 @@ export class MobileConnections {
 
   desktopView(): DesktopPairingView {
     this.expire()
-    const connected = this.connectedKeysFor("desktop")
+    const connected = collectConnectedKeys(this.peers, "desktop")
     return {
       status: this.desktopStatus,
       attempt: desktopPairingAttemptView(this.desktopAttempt),
@@ -314,44 +320,41 @@ export class MobileConnections {
   }
 
   revoke(deviceId: string): MobileRevokeResult {
-    return this.revokeByRole("mobile", deviceId, () => this.view())
+    return this.revokeRole("mobile", deviceId, () => this.view())
   }
 
   revokeDesktop(deviceId: string): DesktopRevokeResult {
-    return this.revokeByRole("desktop", deviceId, () => this.desktopView())
+    return this.revokeRole("desktop", deviceId, () => this.desktopView())
   }
 
-  private revokeByRole<TView>(
-    role: "mobile" | "desktop",
-    deviceId: string,
-    viewFor: () => TView,
-  ): { status: "missing-device" | "storage-unavailable" | "revoked"; pairing: TView } {
-    const device = this.devices.findById(deviceId, role)
-    if (!device) return { status: "missing-device", pairing: viewFor() }
-    try {
-      this.devices.remove(device)
-    } catch {
-      return { status: "storage-unavailable", pairing: viewFor() }
-    }
-    const cancelAttempt = disconnectRevokedPeers({
+  private revokeRole<TView>(role: "mobile" | "desktop", deviceId: string, viewFor: () => TView) {
+    return revokePairedDevice({
+      ctx: this.ctx,
+      devices: this.devices,
       peers: this.peers,
-      publicKey: device.publicKey,
+      role,
+      deviceId,
       mobileAttempt: this.attempt,
       desktopAttempt: this.desktopAttempt,
-      forceNotice: role === "desktop",
+      hasNoActiveGrantOrAttempt: () => this.hasNoActiveGrantOrAttempt(),
       dropPeer: (session, close) => this.dropPeer(session, close),
+      onCancelledOrEmpty: () =>
+        role === "mobile"
+          ? this.finishMobile(this.attempt ? "cancelled" : "idle")
+          : this.finishDesktop(this.desktopAttempt ? "cancelled" : "idle"),
+      viewFor,
     })
-    if (this.hasNoActiveGrantOrAttempt() || cancelAttempt) {
-      if (role === "mobile") this.finishMobile(this.attempt ? "cancelled" : "idle")
-      else this.finishDesktop(this.desktopAttempt ? "cancelled" : "idle")
-    }
-    revokeDeviceWork(this.ctx, device.publicKey)
-    return { status: "revoked", pairing: viewFor() }
+  }
+
+  /** 挂载桌面端 Main 传入的远程主机代理桥接端口，启用面向手机的 `hosts.proxy` 能力。 */
+  attachRemoteHostsBridge(port: BridgePortLike): void {
+    this.remoteHostsBridge.attachPort(port)
   }
 
   dispose(): void {
     this.disposed = true
     this.unsubscribe()
+    this.remoteHostsBridge.dispose()
     this.finishMobile("cancelled", false)
     this.finishDesktop("cancelled", false)
     this.transports.disconnect(true)
@@ -386,16 +389,6 @@ export class MobileConnections {
   /** 返回当前已启动的 LAN 服务实例。 */
   get lanServer(): LanServer | undefined {
     return this.transports.currentLanServer
-  }
-
-  private connectedKeysFor(role: "mobile" | "desktop"): Set<string> {
-    const connected = new Set<string>()
-    for (const peer of this.peers.values()) {
-      if (peer.phase === "ready" && peer.role === role && peer.device) {
-        connected.add(peer.device.publicKey)
-      }
-    }
-    return connected
   }
 
   private hasNoActiveGrantOrAttempt(): boolean {
@@ -475,6 +468,7 @@ export class MobileConnections {
         devices: this.devices,
         relay: this.relay,
         push: this.push,
+        remoteHostsBridge: this.remoteHostsBridge,
         hostName: () => this.hostName(),
         now: this.now,
         currentMobileAttempt: () => this.attempt,

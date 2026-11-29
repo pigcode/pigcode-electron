@@ -1,5 +1,10 @@
 import { createHash, randomUUID } from "node:crypto"
-import type { HostReminder, MobileReminderSettings } from "@pigcode/contracts"
+import {
+  HOST_LOCAL_ID,
+  hostReminderSchema,
+  type HostReminder,
+  type MobileReminderSettings,
+} from "@pigcode/contracts"
 import type { Context } from "cordis"
 import { attachHostReminders } from "../rpc/host-reminders"
 import type { RelayCredentialCipher } from "../services/relay-settings"
@@ -28,6 +33,28 @@ export class MobilePushReminders {
     }
   }
 
+  /** 将远程主机转发来的提醒编码为 `host:<hostId>:<id>` 命名空间并通过本机 Relay 下发 APNs。 */
+  forwardRemoteReminder(hostId: string, reminder: HostReminder): void {
+    const raw = hostReminderSchema.safeParse(reminder)
+    if (!raw.success) return
+    const trimmedHostId = hostId.trim()
+    if (!trimmedHostId || trimmedHostId === HOST_LOCAL_ID || trimmedHostId.includes(":")) return
+    const parsed = hostReminderSchema.safeParse({
+      version: raw.data.version,
+      kind: raw.data.kind,
+      threadId: `host:${trimmedHostId}:${raw.data.threadId}`,
+      eventId: `host:${trimmedHostId}:${raw.data.eventId}`,
+    })
+    if (!parsed.success) return
+    if (
+      Buffer.byteLength(parsed.data.threadId, "utf8") > 128 ||
+      Buffer.byteLength(parsed.data.eventId, "utf8") > 256
+    ) {
+      return
+    }
+    this.send(parsed.data)
+  }
+
   async report(publicKey: string, settings: MobileReminderSettings): Promise<boolean> {
     const device = this.devices.find(publicKey)
     if (!device) return false
@@ -35,30 +62,46 @@ export class MobilePushReminders {
     const report = Symbol()
     this.pending.set(publicKey, report)
     try {
-      const registration = settings.enabled && settings.permission === "granted" &&
-        device.platform === "ios" ? settings.apns : undefined
+      const registration =
+        settings.enabled && settings.permission === "granted" && device.platform === "ios"
+          ? settings.apns
+          : undefined
       if (!registration) {
         this.devices.reportReminders(publicKey, settings)
         return true
       }
       const { environment, token, observationId } = registration
-      const fingerprint = createHash("sha256").update(environment).update("\0").update(token).digest("hex")
-      if (device.invalidApns?.fingerprint === fingerprint &&
-          device.invalidApns.observationId === observationId) {
+      const fingerprint = createHash("sha256")
+        .update(environment)
+        .update("\0")
+        .update(token)
+        .digest("hex")
+      if (
+        device.invalidApns?.fingerprint === fingerprint &&
+        device.invalidApns.observationId === observationId
+      ) {
         this.devices.reportReminders(publicKey, settings)
         return true
       }
       if (device.apns?.fingerprint === fingerprint) {
         const target = device.apns
-        this.devices.reportReminders(publicKey, settings, target.observationId === observationId
-          ? target
-          : { ...target, observationId, registrationId: randomUUID() })
+        this.devices.reportReminders(
+          publicKey,
+          settings,
+          target.observationId === observationId
+            ? target
+            : { ...target, observationId, registrationId: randomUUID() },
+        )
         return true
       }
       const sealedToken = await this.cipher.seal(registration.token)
       if (!authorized() || this.pending.get(publicKey) !== report) return false
       this.devices.reportReminders(publicKey, settings, {
-        registrationId: randomUUID(), environment, sealedToken, fingerprint, observationId,
+        registrationId: randomUUID(),
+        environment,
+        sealedToken,
+        fingerprint,
+        observationId,
       })
       return true
     } catch {
@@ -88,15 +131,28 @@ export class MobilePushReminders {
     if (!relay) return
     for (const { publicKey, apns } of this.devices.reminderTargets()) {
       if (!apns || !relay.supportsPush(apns.environment)) continue
-      void this.cipher.open(apns.sealedToken).then((token) => {
-        const device = this.devices.find(publicKey)
-        if (this.relay() !== relay || device?.apns?.registrationId !== apns.registrationId ||
-            !device.reminders?.enabled || device.reminders.permission !== "granted") return
-        relay.sendReminder({
-          deviceId: pairedDeviceId(publicKey), registrationId: apns.registrationId,
-          environment: apns.environment, token,
-        }, reminder)
-      }).catch(() => console.error("[host] could not submit the APNs reminder"))
+      void this.cipher
+        .open(apns.sealedToken)
+        .then((token) => {
+          const device = this.devices.find(publicKey)
+          if (
+            this.relay() !== relay ||
+            device?.apns?.registrationId !== apns.registrationId ||
+            !device.reminders?.enabled ||
+            device.reminders.permission !== "granted"
+          )
+            return
+          relay.sendReminder(
+            {
+              deviceId: pairedDeviceId(publicKey),
+              registrationId: apns.registrationId,
+              environment: apns.environment,
+              token,
+            },
+            reminder,
+          )
+        })
+        .catch(() => console.error("[host] could not submit the APNs reminder"))
     }
   }
 }

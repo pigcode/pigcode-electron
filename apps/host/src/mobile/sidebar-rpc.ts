@@ -1,7 +1,15 @@
 import type { Context } from "cordis"
 import type { HostTransport } from "@pigcode/client-runtime/transport"
 import {
+  HOST_LOCAL_ID,
+  MOBILE_HOSTS_PROXY_FEATURE,
   commandSchemas,
+  mobileHostRpcParamsSchema,
+  mobileHostSnapshotParamsSchema,
+  mobileHostsListParamsSchema,
+  mobileHostsMethods,
+  mobileHostsSubscribeParamsSchema,
+  mobileHostsSubscribeResultSchema,
   mobileProjectListParamsSchema,
   mobileProjectListResultSchema,
   mobileRelaySavedSchema,
@@ -29,6 +37,7 @@ import { QueueOperationError } from "../agents/message-queue"
 import { AttachmentError } from "../services/attachments"
 import type { PairedDevices } from "./paired-devices"
 import { requireMobileThread } from "./command-receipts"
+import { isForbiddenNestedHostMethod } from "./local-host-proxy-protocol"
 import { createDirectMobileDeviceAccess, type MobileDeviceAccess } from "./mobile-device-access"
 import { mobileErrorMessages, mobileParams as params, MobileRequestError } from "./request-error"
 import { MobileDomainRouter, UNHANDLED_MOBILE_REQUEST, type MobileSession } from "./sidebar-domains"
@@ -116,6 +125,7 @@ export class MobileSidebarRpc {
   stop(): void {
     this.active = false
     this.domains.close()
+    this.session.hostProxy?.close()
     this.stopMessages?.()
     this.stopSidebar?.()
     this.stopSidebar = undefined
@@ -195,8 +205,49 @@ export class MobileSidebarRpc {
     }
   }
 
-  private dispatch(request: RpcRequest, onReply: (callback: () => void) => void): unknown {
-    const routed = this.domains.dispatch(request, onReply)
+  private dispatch(
+    request: RpcRequest,
+    onReply: (callback: () => void) => void,
+    localOnly = false,
+  ): unknown {
+    const hostProxy = this.session.features.includes(MOBILE_HOSTS_PROXY_FEATURE)
+      ? this.session.hostProxy
+      : undefined
+    if (hostProxy) {
+      switch (request.method) {
+        case mobileHostsMethods.list:
+          this.requirePairedDevice()
+          params(mobileHostsListParamsSchema, request.params)
+          return hostProxy.listHosts()
+        case mobileHostsMethods.subscribe:
+          this.requirePairedDevice()
+          params(mobileHostsSubscribeParamsSchema, request.params)
+          hostProxy.subscribeHosts()
+          return mobileHostsSubscribeResultSchema.parse({})
+        case mobileHostsMethods.snapshot: {
+          this.requirePairedDevice()
+          const query = params(mobileHostSnapshotParamsSchema, request.params)
+          return hostProxy.getSnapshot(query.hostId)
+        }
+        case mobileHostsMethods.rpc: {
+          this.requirePairedDevice()
+          const parsed = params(mobileHostRpcParamsSchema, request.params)
+          if (parsed.hostId === HOST_LOCAL_ID) {
+            if (isForbiddenNestedHostMethod(parsed.method)) {
+              throw new MobileRequestError("METHOD_NOT_AVAILABLE", undefined, false)
+            }
+            return this.dispatch(
+              { jsonrpc: "2.0", id: request.id, method: parsed.method, params: parsed.params },
+              onReply,
+              true,
+            )
+          }
+          return hostProxy.callRemote(parsed.hostId, parsed.method, parsed.params)
+        }
+      }
+    }
+
+    const routed = this.domains.dispatch(request, onReply, localOnly)
     if (routed !== UNHANDLED_MOBILE_REQUEST) return routed
 
     if (!this.session.features.includes("sidebar.read")) {
