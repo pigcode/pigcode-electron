@@ -57,8 +57,12 @@
 .chat-keep[data-hidden] {
   position: absolute;
   inset: 0;
+  visibility: hidden;
   content-visibility: hidden;
   pointer-events: none;
+}
+.chat-keep[data-hidden] .panel-top .spacer {
+  -webkit-app-region: no-drag;
 }
 .panel-scroll {
   flex: 1;

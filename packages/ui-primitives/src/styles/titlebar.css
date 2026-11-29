@@ -48,20 +48,20 @@
   background: var(--hover);
 }
 
-/* 侧栏顶行按钮固定在窗口左上角：展开时左边开关、右边搜索与前进后退；
-   侧栏收起后挨在一起，排进内容区顶栏的左端。这一行的拖动区由它自己提供，
-   下面的 .side-top 只占位，不再声明拖动区，否则会盖住按钮 */
+/* 侧栏顶行按钮固定在窗口左上角（紧贴交通灯右侧）：展开时左边开关、右边搜索与前进后退；
+   侧栏收起后挨在一起，排进内容区顶栏的左端。按钮容器本身保持 no-drag，避免 macOS 侧栏收起后
+   父级 drag 区域吞掉按钮点击；只有展开时中间拉开的 .window-controls-gap 提供拖动区。 */
 .window-controls {
   position: fixed;
   top: var(--titlebar-h);
-  left: 0;
+  left: var(--controls-left);
   z-index: 75;
   display: flex;
   align-items: center;
-  width: var(--sidebar-w);
+  width: calc(var(--sidebar-w) - var(--controls-left));
   height: var(--topbar-h);
-  padding: 0 10px 0 var(--controls-left);
-  -webkit-app-region: drag;
+  padding-right: 10px;
+  -webkit-app-region: no-drag;
 }
 .window-controls > .btn {
   -webkit-app-region: no-drag;
@@ -70,8 +70,10 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  align-self: stretch;
   flex: 1 1 auto;
   min-width: 4px;
+  -webkit-app-region: drag;
 }
 .app.is-collapsed .window-controls {
   width: auto;
@@ -79,6 +81,7 @@
 }
 .app.is-collapsed .window-controls-gap {
   flex: 0 0 4px;
+  -webkit-app-region: no-drag;
 }
 /* 按钮是 Button 的 plain 变体加 .icon-btn；展开侧栏时（aria-expanded）也保持这个颜色 */
 .window-controls .btn.icon-btn {
@@ -111,13 +114,15 @@
   }
   .window-controls-gap {
     flex: 0 0 4px;
+    -webkit-app-region: no-drag;
   }
   /* 抽屉打开时顶行按钮回到侧栏的排法：开关在左，搜索与前进后退在右 */
   .app.is-drawer-open .window-controls {
-    width: var(--sidebar-w);
+    width: calc(var(--sidebar-w) - var(--controls-left));
     padding-right: 10px;
   }
   .app.is-drawer-open .window-controls-gap {
     flex: 1 1 auto;
+    -webkit-app-region: drag;
   }
 }

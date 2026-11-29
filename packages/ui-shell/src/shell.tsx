@@ -343,16 +343,6 @@ export function Shell({
   return (
     <div className={appClass} style={appStyle}>
       {menus ? <TitleBar menus={menus} label={t("menu.label")} /> : null}
-      <WindowControls
-        updates={updates}
-        sidebarOpen={narrow ? drawerOpen : open}
-        canGoBack={canGoBack}
-        canGoForward={canGoForward}
-        onToggleSidebar={toggleSidebar}
-        onSearch={() => setPaletteOpen(true)}
-        onBack={() => onBack?.()}
-        onForward={() => onForward?.()}
-      />
       <aside
         className={shortcutHints ? "sidebar show-shortcuts" : "sidebar"}
         aria-label={inSettings ? t("settings.title") : t("nav.projects")}
@@ -454,6 +444,18 @@ export function Shell({
           </div>
         ) : null}
       </div>
+      {/* 顶行按钮放在 workspace 之后：Chromium 按 DOM 顺序汇总 app-region，忽略 z-index；
+          放最后确保内容区顶栏的拖动区无论收起还是切换页面都不会反盖左上角按钮。 */}
+      <WindowControls
+        updates={updates}
+        sidebarOpen={narrow ? drawerOpen : open}
+        canGoBack={canGoBack}
+        canGoForward={canGoForward}
+        onToggleSidebar={toggleSidebar}
+        onSearch={() => setPaletteOpen(true)}
+        onBack={() => onBack?.()}
+        onForward={() => onForward?.()}
+      />
       <ShellOverlays
         dialogOpen={dialogOpen}
         onDialogOpenChange={(next) => {

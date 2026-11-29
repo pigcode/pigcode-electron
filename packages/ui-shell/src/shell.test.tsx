@@ -167,6 +167,27 @@ describe("Shell", () => {
     expect(screen.getByRole("dialog", { name: "操作" })).toBeTruthy()
   })
 
+  it("places window controls after workspace in DOM order and keeps collapse/expand buttons working", () => {
+    const { container } = renderShell()
+    const app = container.querySelector(".app")
+    const workspace = container.querySelector(".workspace")
+    const controls = container.querySelector(".window-controls")
+    expect(workspace).toBeTruthy()
+    expect(controls).toBeTruthy()
+    expect(
+      Boolean(
+        workspace &&
+        controls &&
+        workspace.compareDocumentPosition(controls) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true)
+
+    fireEvent.click(screen.getByRole("button", { name: "收起侧栏" }))
+    expect(app?.classList.contains("is-collapsed")).toBe(true)
+    fireEvent.click(screen.getByRole("button", { name: "展开侧栏" }))
+    expect(app?.classList.contains("is-collapsed")).toBe(false)
+  })
+
   it("does not open the command palette over an open dialog", () => {
     renderShell()
     const dialog = document.createElement("div")

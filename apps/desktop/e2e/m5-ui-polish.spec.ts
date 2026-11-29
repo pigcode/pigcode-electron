@@ -49,6 +49,62 @@ test("polished shell: auto title, command palette and shortcuts", async () => {
     await expect(page.locator(".right-panel")).toBeHidden()
     await page.keyboard.press("Meta+b")
     await expect(page.locator(".app")).toHaveClass(/is-collapsed/)
+
+    // 侧栏收起后：顶行按钮容器位于 workspace 之后且本身及间隙均为 no-drag，点击搜索与展开侧栏均可正常响应。
+    const collapsedMetrics = await page.evaluate(() => {
+      const workspace = document.querySelector(".workspace")
+      const controls = document.querySelector(".window-controls")
+      const gap = document.querySelector(".window-controls-gap")
+      const spacer = document.querySelector(".panel-top .spacer")
+      const readRegion = (el: Element | null) =>
+        el
+          ? getComputedStyle(el).getPropertyValue("app-region") ||
+            getComputedStyle(el).getPropertyValue("-webkit-app-region")
+          : ""
+      return {
+        controlsAfterWorkspace: Boolean(
+          workspace &&
+          controls &&
+          workspace.compareDocumentPosition(controls) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ),
+        controlsRegion: readRegion(controls),
+        gapRegion: readRegion(gap),
+        controlsRight: controls?.getBoundingClientRect().right ?? 0,
+        spacerLeft: spacer?.getBoundingClientRect().left ?? 0,
+      }
+    })
+    expect(collapsedMetrics.controlsAfterWorkspace).toBe(true)
+    expect(collapsedMetrics.controlsRegion).toBe("no-drag")
+    expect(collapsedMetrics.gapRegion).toBe("no-drag")
+    expect(collapsedMetrics.controlsRight).toBeLessThanOrEqual(collapsedMetrics.spacerLeft)
+
+    await page.locator(".window-controls").getByRole("button", { name: "搜索" }).click()
+    await expect(page.locator(".palette")).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(page.locator(".palette")).toBeHidden()
+
+    await page.locator(".window-controls").getByRole("button", { name: "展开侧栏" }).click()
+    await expect(page.locator(".app")).not.toHaveClass(/is-collapsed/)
+
+    // 切到定时任务后再收起侧栏：隐藏的 chat-keep 不得暴露 drag 区域，左上角展开按钮仍可点击。
+    await page.getByRole("button", { name: "定时任务" }).click()
+    await page.locator(".window-controls").getByRole("button", { name: "收起侧栏" }).click()
+    await expect(page.locator(".app")).toHaveClass(/is-collapsed/)
+    const hiddenChatDrag = await page.evaluate(() => {
+      const keep = document.querySelector(".chat-keep[data-hidden]")
+      const spacer = keep?.querySelector(".panel-top .spacer") ?? null
+      return {
+        keepVisibility: keep ? getComputedStyle(keep).visibility : "",
+        spacerRegion: spacer
+          ? getComputedStyle(spacer).getPropertyValue("app-region") ||
+            getComputedStyle(spacer).getPropertyValue("-webkit-app-region")
+          : "",
+      }
+    })
+    expect(hiddenChatDrag.keepVisibility).toBe("hidden")
+    expect(hiddenChatDrag.spacerRegion).toBe("no-drag")
+    await page.locator(".window-controls").getByRole("button", { name: "展开侧栏" }).click()
+    await expect(page.locator(".app")).not.toHaveClass(/is-collapsed/)
   } finally {
     await app.close()
   }

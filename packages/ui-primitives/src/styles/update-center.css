@@ -4,6 +4,10 @@
 .app.is-collapsed .window-controls-gap:has(.update-indicator) {
   flex-basis: var(--control-bar);
 }
+.app.is-collapsed:has(.update-indicator) .panel-top,
+.app.is-collapsed.is-right-max:has(.update-indicator) .right-panel-bar {
+  padding-left: calc(var(--controls-w) + var(--control-bar));
+}
 .update-indicator {
   -webkit-app-region: no-drag;
 }
@@ -157,5 +161,10 @@
 @media (max-width: 960px) {
   .window-controls-gap:has(.update-indicator) {
     flex-basis: var(--control-bar);
+  }
+  .app:has(.update-indicator) .panel-top,
+  .app.is-collapsed:has(.update-indicator) .panel-top,
+  .app.is-right-max:has(.update-indicator) .right-panel-bar {
+    padding-left: calc(var(--controls-w) + var(--control-bar));
   }
 }
