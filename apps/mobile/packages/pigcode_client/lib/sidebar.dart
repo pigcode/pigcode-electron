@@ -63,18 +63,19 @@ class MobileSidebarCommands {
 class MobileSidebar {
   MobileSidebar._(this._rpc);
 
-  final HostRpc _rpc;
+  final HostRequests _rpc;
   final _updates = StreamController<SidebarSnapshot>.broadcast();
   late StreamSubscription<Map<String, dynamic>> _subscription;
   bool _started = false;
   bool _loading = false;
+  bool _closed = false;
   int _revision = 0;
   SidebarSnapshot? _snapshot;
 
   SidebarSnapshot? get snapshot => _snapshot;
   Stream<SidebarSnapshot> get updates => _updates.stream;
 
-  static Future<MobileSidebar> open(HostRpc rpc) async {
+  static Future<MobileSidebar> open(HostRequests rpc) async {
     final sidebar = MobileSidebar._(rpc);
     sidebar._subscription = rpc.notifications.listen(
       sidebar._notified,
@@ -90,6 +91,7 @@ class MobileSidebar {
       await sidebar._load();
       return sidebar;
     } catch (_) {
+      sidebar._closed = true;
       await sidebar._subscription.cancel();
       unawaited(sidebar._updates.close());
       rethrow;
@@ -109,11 +111,20 @@ class MobileSidebar {
   );
 
   Future<void> refresh() async {
-    if (!_loading) await _load();
+    if (!_loading && !_closed) await _load();
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _subscription.cancel();
+    if (!_updates.isClosed) {
+      await _updates.close();
+    }
   }
 
   void _notified(Map<String, dynamic> message) {
-    if (message['method'] != MobileSidebarMethods.changed) return;
+    if (_closed || message['method'] != MobileSidebarMethods.changed) return;
     try {
       MobileSidebarChanged.fromJson(message['params'] as Map<String, dynamic>);
     } catch (_) {
@@ -123,7 +134,7 @@ class MobileSidebar {
     if (_started && !_loading) {
       unawaited(
         _load().catchError((Object error, StackTrace stack) {
-          if (!_updates.isClosed) _updates.addError(error, stack);
+          if (!_closed && !_updates.isClosed) _updates.addError(error, stack);
         }),
       );
     }
@@ -131,8 +142,9 @@ class MobileSidebar {
 
   Future<void> _load() async {
     _loading = true;
+    bool cancelled() => _closed || _updates.isClosed;
     try {
-      while (!_updates.isClosed) {
+      while (!cancelled()) {
         final revision = _revision;
         final projects = await _allPages(
           (offset) => listProjects(
@@ -141,7 +153,9 @@ class MobileSidebar {
               limit: mobileSidebarPageSize,
             ),
           ),
+          isCancelled: cancelled,
         );
+        if (cancelled()) return;
         final threads = await _allPages(
           (offset) => listThreads(
             MobileThreadListParams(
@@ -149,9 +163,10 @@ class MobileSidebar {
               limit: mobileSidebarPageSize,
             ),
           ),
+          isCancelled: cancelled,
         );
+        if (cancelled()) return;
         if (revision != _revision) continue;
-        if (_updates.isClosed) return;
         final snapshot = SidebarSnapshot(
           projects: projects,
           threads: threads,
@@ -167,11 +182,15 @@ class MobileSidebar {
   }
 }
 
-Future<List<T>> _allPages<T>(Future<List<T>> Function(int) request) async {
+Future<List<T>> _allPages<T>(
+  Future<List<T>> Function(int) request, {
+  required bool Function() isCancelled,
+}) async {
   final result = <T>[];
-  while (true) {
+  while (!isCancelled()) {
     final page = await request(result.length);
-    if (page.isEmpty) return result;
+    if (isCancelled() || page.isEmpty) return result;
     result.addAll(page);
   }
+  return result;
 }

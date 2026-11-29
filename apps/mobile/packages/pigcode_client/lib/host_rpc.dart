@@ -4,6 +4,8 @@ import 'package:pigcode_transport/pigcode_transport.dart';
 
 import 'sidebar_models.dart';
 
+const localHostId = 'local';
+
 class MobileRpcFailure implements Exception {
   const MobileRpcFailure(this.problem);
   final MobileRpcProblem problem;
@@ -12,6 +14,57 @@ class MobileRpcFailure implements Exception {
 abstract interface class HostRequests {
   Stream<Map<String, dynamic>> get notifications;
   Future<Object?> call(String method, Map<String, Object?> params);
+}
+
+/// 按目标主机隔离 RPC 调用与服务端通知：
+/// - `local` 直通当前连接，并屏蔽 `host.event` / `hosts.changed` 控制帧；
+/// - 远端主机自动封装为 `host.rpc`，并从 `host.event` 解包归属该主机的通知。
+class ScopedHostRequests implements HostRequests {
+  ScopedHostRequests(this._root, this.hostId) {
+    if (hostId.isEmpty) {
+      throw ArgumentError.value(hostId, 'hostId', 'must not be empty');
+    }
+  }
+
+  final HostRequests _root;
+  final String hostId;
+
+  bool get isLocal => hostId == localHostId;
+
+  @override
+  Stream<Map<String, dynamic>> get notifications {
+    if (isLocal) {
+      return _root.notifications.where((event) {
+        final method = event['method'];
+        return method != 'host.event' && method != 'hosts.changed';
+      });
+    }
+    return _root.notifications.expand((event) sync* {
+      if (event['method'] != 'host.event') return;
+      final params = event['params'];
+      if (params is! Map<String, dynamic>) return;
+      if (params['hostId'] != hostId) return;
+      final innerMethod = params['method'];
+      final innerParams = params['params'];
+      if (innerMethod is! String || innerMethod.isEmpty) return;
+      if (innerParams is! Map<String, dynamic>) return;
+      yield <String, dynamic>{
+        'jsonrpc': '2.0',
+        'method': innerMethod,
+        'params': innerParams,
+      };
+    });
+  }
+
+  @override
+  Future<Object?> call(String method, Map<String, Object?> params) {
+    if (isLocal) return _root.call(method, params);
+    return _root.call('host.rpc', {
+      'hostId': hostId,
+      'method': method,
+      'params': params,
+    });
+  }
 }
 
 /// One receiver owns the encrypted link after authentication. Replies remain

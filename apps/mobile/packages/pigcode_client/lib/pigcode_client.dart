@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -16,6 +17,8 @@ import 'sidebar_models.dart';
 import 'src/agent_manage.dart';
 import 'src/attachments.dart';
 import 'src/computer_summary.dart';
+import 'src/host_scope.dart';
+import 'src/hosts.dart';
 import 'src/plugin_manage.dart';
 import 'src/preview.dart';
 import 'src/project_manage.dart';
@@ -25,7 +28,8 @@ import 'src/workbench.dart';
 import 'src/workbench_write.dart';
 import 'timeline.dart';
 
-export 'host_rpc.dart' show MobileRpcFailure;
+export 'host_rpc.dart'
+    show HostRequests, MobileRpcFailure, ScopedHostRequests, localHostId;
 export 'command_models.dart';
 export 'composer_commands.dart';
 export 'composer_models.dart';
@@ -46,6 +50,8 @@ export 'sidebar_models.dart';
 export 'src/agent_manage.dart';
 export 'src/attachments.dart';
 export 'src/computer_summary.dart';
+export 'src/host_scope.dart';
+export 'src/hosts.dart';
 export 'src/plugin_manage.dart';
 export 'src/preview.dart';
 export 'src/project_manage.dart';
@@ -87,41 +93,44 @@ const mobileClientFeatures = <String>[
   'schedules.manage',
   'plugins.manage',
   'computer.summary',
+  'hosts.proxy',
 ];
 
 class MobileConnection {
-  MobileConnection._(
-    this._link,
-    this.computerId,
-    this.computerName,
-    this.computer,
-    this._acceptsRelayReceipt,
-    this.supportsSidebar,
-    this.supportsSidebarCommands,
-    this.supportsTimeline,
-    this.supportsRunCommands,
-    this.supportsRequestCommands,
-    this.supportsDraftCommands,
-    this.supportsQueueCommands,
-    this.supportsTimelineResume,
-    this.supportsRunChanges,
-    this.supportsComposerControls,
-    this.supportsComposerMentions,
-    this.supportsAttachments,
-    this.supportsWorkbenchRead,
-    this.supportsWorkbenchWrite,
-    this.supportsPreviewTunnel,
-    this.supportsTerminal,
-    this.supportsProjectManage,
-    this.supportsProjectWorktrees,
-    this.supportsAgentManage,
-    this.supportsScheduleManage,
-    this.supportsPluginManage,
-    this.supportsComputerSummary,
-    this._reportsReminderSettings,
-    this._registersApns,
-    this.deviceId,
-  ) : _rpc = HostRpc(_link);
+  MobileConnection.fromLink({
+    required SecureLink link,
+    required this.computerId,
+    required this.computerName,
+    required this.computer,
+    required this.deviceId,
+    this._acceptsRelayReceipt = false,
+    this.supportsSidebar = true,
+    this.supportsSidebarCommands = true,
+    this.supportsTimeline = true,
+    this.supportsRunCommands = true,
+    this.supportsRequestCommands = true,
+    this.supportsDraftCommands = true,
+    this.supportsQueueCommands = true,
+    this.supportsTimelineResume = true,
+    this.supportsRunChanges = true,
+    this.supportsComposerControls = true,
+    this.supportsComposerMentions = true,
+    this.supportsAttachments = true,
+    this.supportsWorkbenchRead = true,
+    this.supportsWorkbenchWrite = true,
+    this.supportsPreviewTunnel = true,
+    this.supportsTerminal = true,
+    this.supportsProjectManage = true,
+    this.supportsProjectWorktrees = true,
+    this.supportsAgentManage = true,
+    this.supportsScheduleManage = true,
+    this.supportsPluginManage = true,
+    this.supportsComputerSummary = true,
+    this.supportsHostProxy = false,
+    this._reportsReminderSettings = false,
+    this._registersApns = false,
+  }) : _link = link,
+       _rpc = HostRpc(link);
 
   final SecureLink _link;
   bool get isDirect => _link.isDirect;
@@ -151,70 +160,100 @@ class MobileConnection {
   final bool supportsScheduleManage;
   final bool supportsPluginManage;
   final bool supportsComputerSummary;
+  final bool supportsHostProxy;
   final bool _reportsReminderSettings;
   final bool _registersApns;
   final String deviceId;
-  late final MobileRunCommands runCommands = MobileRunCommands(_rpc);
-  late final MobileSidebarCommands sidebarCommands = MobileSidebarCommands(
-    _rpc,
-  );
-  late final MobileRunChanges changes = MobileRunChanges(_rpc);
-  late final MobileDraftCommands drafts = MobileDraftCommands(_rpc);
-  late final MobileComposerCommands composer = MobileComposerCommands(_rpc);
-  late final MobileMentionCommands mentions = MobileMentionCommands(_rpc);
-  late final MobileAttachmentCommands attachments = MobileAttachmentCommands(
-    _rpc,
-    supportsAttachments: supportsAttachments,
-  );
-  late final MobileWorkbenchCommands workbench = MobileWorkbenchCommands(
-    _rpc,
-    supportsWorkbenchRead: supportsWorkbenchRead,
-  );
-  late final MobileWorkbenchWriteClient workbenchWrite =
-      MobileWorkbenchWriteClient(
-        _rpc,
-        supportsWorkbenchWrite: supportsWorkbenchWrite,
-      );
-  late final MobilePreviewCommands preview = MobilePreviewCommands(
-    _rpc,
-    supportsPreviewTunnel: supportsPreviewTunnel,
-  );
-  late final MobileTerminalClient terminal = MobileTerminalClient(
-    _rpc,
-    supportsTerminal: supportsTerminal,
-  );
-  late final MobileProjectManageClient projects = MobileProjectManageClient(
-    _rpc,
-    supportsProjectManage: supportsProjectManage,
-  );
-  late final MobileProjectWorktreesClient projectWorktrees =
-      MobileProjectWorktreesClient(_rpc, supported: supportsProjectWorktrees);
-  late final MobileAgentManageClient agents = MobileAgentManageClient(
-    _rpc,
-    supportsAgentManage: supportsAgentManage,
-  );
-  late final MobileScheduleManageClient schedules = MobileScheduleManageClient(
-    _rpc,
-    supportsScheduleManage: supportsScheduleManage,
-  );
-  late final MobilePluginManageClient plugins = MobilePluginManageClient(
-    _rpc,
-    supportsPluginManage: supportsPluginManage,
-  );
-  late final MobileSummaryClient summary = MobileSummaryClient(
-    _rpc,
-    supportsComputerSummary: supportsComputerSummary,
-    computerId: computerId,
-    computerName: computerName,
-  );
-  late final MobileQueueCommands queue = MobileQueueCommands(_rpc);
-  late final MobilePendingRequests pendingRequests = MobilePendingRequests(
-    _rpc,
-  );
   final HostRpc _rpc;
-  Future<MobileSidebar>? _sidebar;
-  Future<MobileTimeline>? _timeline;
-  String? _selectedThread;
+  final _scopes = <String, MobileHostScope>{};
+  MobileHostsClient? _hosts;
+  bool _closed = false;
+  Future<void>? _closing;
+
+  MobileHostsClient get hosts {
+    final existing = _hosts;
+    if (existing != null) return existing;
+    final client = MobileHostsClient(_rpc, supported: supportsHostProxy);
+    if (_closed) {
+      unawaited(client.dispose());
+    }
+    return _hosts = client;
+  }
+
+  MobileHostScope get _localScope => forHost(localHostId);
+
+  MobileHostScope forHost(String hostId) {
+    if (_closed) {
+      throw const ConnectionFailure('closed');
+    }
+    if (hostId.isEmpty) {
+      throw ArgumentError.value(hostId, 'hostId', 'must not be empty');
+    }
+    final existing = _scopes[hostId];
+    if (existing != null && !existing.isDisposed) {
+      return existing;
+    }
+    final isLocal = hostId == localHostId;
+    final scope = MobileHostScope(
+      hostId: hostId,
+      rootRpc: _rpc,
+      computerId: isLocal ? computerId : '',
+      computerName: isLocal ? computerName : '',
+      supportsSidebar: supportsSidebar,
+      supportsSidebarCommands: supportsSidebarCommands,
+      supportsTimeline: supportsTimeline,
+      supportsRunCommands: supportsRunCommands,
+      supportsRequestCommands: supportsRequestCommands,
+      supportsDraftCommands: supportsDraftCommands,
+      supportsQueueCommands: supportsQueueCommands,
+      supportsTimelineResume: supportsTimelineResume,
+      supportsRunChanges: supportsRunChanges,
+      supportsComposerControls: supportsComposerControls,
+      supportsComposerMentions: supportsComposerMentions,
+      supportsAttachments: supportsAttachments,
+      supportsWorkbenchRead: supportsWorkbenchRead,
+      supportsWorkbenchWrite: supportsWorkbenchWrite,
+      supportsPreviewTunnel: supportsPreviewTunnel,
+      supportsTerminal: supportsTerminal,
+      supportsProjectManage: supportsProjectManage,
+      supportsProjectWorktrees: supportsProjectWorktrees,
+      supportsAgentManage: supportsAgentManage,
+      supportsScheduleManage: supportsScheduleManage,
+      supportsPluginManage: supportsPluginManage,
+      supportsComputerSummary: supportsComputerSummary,
+    );
+    _scopes[hostId] = scope;
+    return scope;
+  }
+
+  Future<void> disposeHost(String hostId) async {
+    if (hostId == localHostId || hostId.isEmpty) return;
+    final scope = _scopes.remove(hostId);
+    if (scope != null) {
+      await scope.dispose();
+    }
+  }
+
+  MobileRunCommands get runCommands => _localScope.runCommands;
+  MobileSidebarCommands get sidebarCommands => _localScope.sidebarCommands;
+  MobileRunChanges get changes => _localScope.changes;
+  MobileDraftCommands get drafts => _localScope.drafts;
+  MobileComposerCommands get composer => _localScope.composer;
+  MobileMentionCommands get mentions => _localScope.mentions;
+  MobileAttachmentCommands get attachments => _localScope.attachments;
+  MobileWorkbenchCommands get workbench => _localScope.workbench;
+  MobileWorkbenchWriteClient get workbenchWrite => _localScope.workbenchWrite;
+  MobilePreviewCommands get preview => _localScope.preview;
+  MobileTerminalClient get terminal => _localScope.terminal;
+  MobileProjectManageClient get projects => _localScope.projects;
+  MobileProjectWorktreesClient get projectWorktrees =>
+      _localScope.projectWorktrees;
+  MobileAgentManageClient get agents => _localScope.agents;
+  MobileScheduleManageClient get schedules => _localScope.schedules;
+  MobilePluginManageClient get plugins => _localScope.plugins;
+  MobileSummaryClient get summary => _localScope.summary;
+  MobileQueueCommands get queue => _localScope.queue;
+  MobilePendingRequests get pendingRequests => _localScope.pendingRequests;
 
   Future<MobileAttachmentRef> uploadAttachment({
     required Uint8List bytes,
@@ -224,7 +263,7 @@ class MobileConnection {
     int? height,
     void Function(MobileAttachmentUploadProgress)? onProgress,
     MobileAttachmentCancelToken? cancelToken,
-  }) => attachments.uploadAttachment(
+  }) => _localScope.uploadAttachment(
     bytes: bytes,
     mimeType: mimeType,
     fileName: fileName,
@@ -237,13 +276,13 @@ class MobileConnection {
   Future<MobileAttachmentReadData> readAttachmentThumb(
     String attachmentId, {
     String? threadId,
-  }) => attachments.readAttachmentThumb(attachmentId, threadId: threadId);
+  }) => _localScope.readAttachmentThumb(attachmentId, threadId: threadId);
 
   Future<MobileAttachmentReadData> readAttachmentFull(
     String attachmentId, {
     String? threadId,
     void Function(int received, int total)? onProgress,
-  }) => attachments.readAttachmentFull(
+  }) => _localScope.readAttachmentFull(
     attachmentId,
     threadId: threadId,
     onProgress: onProgress,
@@ -254,7 +293,7 @@ class MobileConnection {
     String path = '',
     int offset = 0,
     int? limit,
-  }) => workbench.listDirectory(
+  }) => _localScope.listDirectory(
     threadId: threadId,
     path: path,
     offset: offset,
@@ -268,7 +307,7 @@ class MobileConnection {
     int? length,
     String mode = 'auto',
     String variant = 'full',
-  }) => workbench.readFile(
+  }) => _localScope.readFile(
     threadId: threadId,
     path: path,
     offset: offset,
@@ -282,7 +321,7 @@ class MobileConnection {
     required String path,
     String variant = 'full',
     void Function(int received, int total)? onProgress,
-  }) => workbench.readFileImage(
+  }) => _localScope.readFileImage(
     threadId: threadId,
     path: path,
     variant: variant,
@@ -294,7 +333,7 @@ class MobileConnection {
     required String query,
     String? glob,
     int? limit,
-  }) => workbench.searchFiles(
+  }) => _localScope.searchFiles(
     threadId: threadId,
     query: query,
     glob: glob,
@@ -302,10 +341,10 @@ class MobileConnection {
   );
 
   Future<MobilePrStatusResult> getPrStatus({required String threadId}) =>
-      workbench.getPrStatus(threadId: threadId);
+      _localScope.getPrStatus(threadId: threadId);
 
   Future<MobilePreviewStatus> getPreviewStatus({String? threadId}) =>
-      preview.getStatus(threadId: threadId);
+      _localScope.getPreviewStatus(threadId: threadId);
 
   Future<MobilePreviewFetchResponse> fetchPreview({
     required String url,
@@ -313,7 +352,7 @@ class MobileConnection {
     Map<String, String>? headers,
     Uint8List? bodyBytes,
     String? requestId,
-  }) => preview.fetch(
+  }) => _localScope.fetchPreview(
     url: url,
     method: method,
     headers: headers,
@@ -325,68 +364,31 @@ class MobileConnection {
     required String bodyStreamId,
     required int offset,
     int? length,
-  }) => preview.readBody(
+  }) => _localScope.readPreviewBody(
     bodyStreamId: bodyStreamId,
     offset: offset,
     length: length,
   );
 
   Future<void> closePreviewBody(String bodyStreamId) =>
-      preview.closeBody(bodyStreamId);
+      _localScope.closePreviewBody(bodyStreamId);
 
   Stream<Uint8List> streamPreviewBody(
     String bodyStreamId, {
     int chunkBytes = mobilePreviewChunkBytes,
-  }) => preview.streamBody(bodyStreamId, chunkBytes: chunkBytes);
+  }) => _localScope.streamPreviewBody(bodyStreamId, chunkBytes: chunkBytes);
 
   Future<MobileSidebar> openSidebar() {
-    if (!supportsSidebar) throw const ConnectionFailure('update-desktop');
-    return _sidebar ??= MobileSidebar.open(_rpc).catchError((
-      Object error,
-      StackTrace stack,
-    ) {
-      _sidebar = null;
-      Error.throwWithStackTrace(error, stack);
-    });
+    if (_closed) return Future.error(const ConnectionFailure('closed'));
+    return _localScope.openSidebar();
   }
 
   Future<MobileTimeline> openTimeline(
     String threadId, {
     TimelineSnapshot? resumeFrom,
   }) {
-    if (!supportsTimeline) throw const ConnectionFailure('update-desktop');
-    final previous = _timeline;
-    if (_selectedThread == threadId && previous != null) return previous;
-    _selectedThread = threadId;
-    late final Future<MobileTimeline> next;
-    next = _selectTimeline(threadId, previous, resumeFrom).catchError((
-      Object error,
-      StackTrace stack,
-    ) {
-      if (identical(_timeline, next)) _timeline = null;
-      Error.throwWithStackTrace(error, stack);
-    });
-    return _timeline = next;
-  }
-
-  Future<MobileTimeline> _selectTimeline(
-    String threadId,
-    Future<MobileTimeline>? previous,
-    TimelineSnapshot? resumeFrom,
-  ) async {
-    if (previous != null) {
-      try {
-        await (await previous).close();
-      } catch (_) {
-        // A failed previous subscription has no timeline to release.
-      }
-    }
-    return MobileTimeline.open(
-      _rpc,
-      threadId,
-      previous: resumeFrom,
-      canResume: supportsTimelineResume,
-    );
+    if (_closed) return Future.error(const ConnectionFailure('closed'));
+    return _localScope.openTimeline(threadId, resumeFrom: resumeFrom);
   }
 
   Future<void> get done => _rpc.done;
@@ -408,7 +410,25 @@ class MobileConnection {
     }
   }
 
-  Future<void> close() => _link.close();
+  Future<void> close() {
+    final inFlight = _closing;
+    if (inFlight != null) return inFlight;
+    _closed = true;
+    return _closing = _closeInternal();
+  }
+
+  Future<void> _closeInternal() async {
+    final hostsClient = _hosts;
+    if (hostsClient != null) {
+      await hostsClient.dispose();
+    }
+    final scopes = List<MobileHostScope>.of(_scopes.values);
+    _scopes.clear();
+    await _link.close();
+    for (final scope in scopes) {
+      await scope.dispose();
+    }
+  }
 
   /// Send only after the app has stored the approved profile. A later resume
   /// announces the stored revision again if the connection was interrupted.
@@ -617,37 +637,39 @@ class MobileConnection {
       final updatedProfile = computer
           .withRelayRevision(revision)
           .withLanAddresses(finalLan);
-      final connection = MobileConnection._(
-        link,
-        status.computerId,
-        status.computerName,
-        updatedProfile,
-        (welcome['features'] as List).contains('relay.saveReceipt'),
-        (welcome['features'] as List).contains('sidebar.read'),
-        (welcome['features'] as List).contains('sidebar.write'),
-        (welcome['features'] as List).contains('timeline.read'),
-        (welcome['features'] as List).contains('run.write'),
-        (welcome['features'] as List).contains('request.write'),
-        (welcome['features'] as List).contains('draft.write'),
-        (welcome['features'] as List).contains('queue.write'),
-        (welcome['features'] as List).contains('timeline.resume'),
-        (welcome['features'] as List).contains('changes.read'),
-        (welcome['features'] as List).contains('composer.controls'),
-        (welcome['features'] as List).contains('composer.mentions'),
-        (welcome['features'] as List).contains('composer.attachments'),
-        (welcome['features'] as List).contains('workbench.read'),
-        (welcome['features'] as List).contains('workbench.write'),
-        (welcome['features'] as List).contains('preview.tunnel'),
-        (welcome['features'] as List).contains('terminal'),
-        (welcome['features'] as List).contains('projects.manage'),
-        (welcome['features'] as List).contains('projects.worktrees'),
-        (welcome['features'] as List).contains('agents.manage'),
-        (welcome['features'] as List).contains('schedules.manage'),
-        (welcome['features'] as List).contains('plugins.manage'),
-        (welcome['features'] as List).contains('computer.summary'),
-        (welcome['features'] as List).contains('reminders.status'),
-        (welcome['features'] as List).contains('reminders.apns'),
-        status.deviceId,
+      final features = welcome['features'] as List;
+      final connection = MobileConnection.fromLink(
+        link: link,
+        computerId: status.computerId,
+        computerName: status.computerName,
+        computer: updatedProfile,
+        deviceId: status.deviceId,
+        acceptsRelayReceipt: features.contains('relay.saveReceipt'),
+        supportsSidebar: features.contains('sidebar.read'),
+        supportsSidebarCommands: features.contains('sidebar.write'),
+        supportsTimeline: features.contains('timeline.read'),
+        supportsRunCommands: features.contains('run.write'),
+        supportsRequestCommands: features.contains('request.write'),
+        supportsDraftCommands: features.contains('draft.write'),
+        supportsQueueCommands: features.contains('queue.write'),
+        supportsTimelineResume: features.contains('timeline.resume'),
+        supportsRunChanges: features.contains('changes.read'),
+        supportsComposerControls: features.contains('composer.controls'),
+        supportsComposerMentions: features.contains('composer.mentions'),
+        supportsAttachments: features.contains('composer.attachments'),
+        supportsWorkbenchRead: features.contains('workbench.read'),
+        supportsWorkbenchWrite: features.contains('workbench.write'),
+        supportsPreviewTunnel: features.contains('preview.tunnel'),
+        supportsTerminal: features.contains('terminal'),
+        supportsProjectManage: features.contains('projects.manage'),
+        supportsProjectWorktrees: features.contains('projects.worktrees'),
+        supportsAgentManage: features.contains('agents.manage'),
+        supportsScheduleManage: features.contains('schedules.manage'),
+        supportsPluginManage: features.contains('plugins.manage'),
+        supportsComputerSummary: features.contains('computer.summary'),
+        supportsHostProxy: features.contains('hosts.proxy'),
+        reportsReminderSettings: features.contains('reminders.status'),
+        registersApns: features.contains('reminders.apns'),
       );
       if (confirm == null) await connection.announceRelaySaved();
       return connection;

@@ -1,6 +1,7 @@
 import '../host_rpc.dart';
 import '../sidebar.dart';
 import '../sidebar_models.dart';
+import 'hosts.dart';
 
 abstract final class MobileSummaryMethods {
   static const summary = 'mobile.summary';
@@ -10,6 +11,7 @@ const mobileSummaryMaxItems = 50;
 const mobileSummaryPreviewLimit = 120;
 const _mobileSummaryLabelLimit = 512;
 const _mobileSummaryComputerNameLimit = 80;
+const _mobileSummaryHostIdLimit = 64;
 
 final _computerIdRegex = RegExp(r'^[0-9a-f]{64}$');
 
@@ -142,6 +144,9 @@ final class MobileSummaryItem {
     required this.unread,
     required this.pinned,
     this.agentName,
+    this.hostId,
+    this.hostName,
+    this.badgeColor,
   });
 
   final String threadId;
@@ -155,6 +160,9 @@ final class MobileSummaryItem {
   final bool unread;
   final bool pinned;
   final String? agentName;
+  final String? hostId;
+  final String? hostName;
+  final MobileHostBadgeColor? badgeColor;
 
   bool get isAttention => status == MobileThreadStatus.waitingApproval;
   bool get isError => status == MobileThreadStatus.failed;
@@ -176,10 +184,14 @@ final class MobileSummaryItem {
       'unread',
       'pinned',
       'agentName',
+      'hostId',
+      'hostName',
+      'badgeColor',
     }, 'MobileSummaryItem');
     final updatedAt = _reqString(json['updatedAt'], 'updatedAt');
     _parseIsoDateTime(updatedAt, 'updatedAt');
     final pendingKindRaw = json['pendingKind'];
+    final badgeColorRaw = json['badgeColor'];
     return MobileSummaryItem(
       threadId: _reqString(json['threadId'], 'threadId'),
       projectId: _reqString(json['projectId'], 'projectId'),
@@ -212,6 +224,21 @@ final class MobileSummaryItem {
         'agentName',
         maxLength: _mobileSummaryLabelLimit,
       ),
+      hostId: _optString(
+        json['hostId'],
+        'hostId',
+        maxLength: _mobileSummaryHostIdLimit,
+      ),
+      hostName: _optString(
+        json['hostName'],
+        'hostName',
+        maxLength: _mobileSummaryComputerNameLimit,
+      ),
+      badgeColor: badgeColorRaw != null
+          ? MobileHostBadgeColor.fromWire(
+              _reqString(badgeColorRaw, 'badgeColor'),
+            )
+          : null,
     );
   }
 
@@ -227,6 +254,9 @@ final class MobileSummaryItem {
     'unread': unread,
     'pinned': pinned,
     'agentName': ?agentName,
+    'hostId': ?hostId,
+    'hostName': ?hostName,
+    'badgeColor': ?badgeColor?.wire,
   };
 
   @override
@@ -242,7 +272,10 @@ final class MobileSummaryItem {
       other.pendingPreview == pendingPreview &&
       other.unread == unread &&
       other.pinned == pinned &&
-      other.agentName == agentName;
+      other.agentName == agentName &&
+      other.hostId == hostId &&
+      other.hostName == hostName &&
+      other.badgeColor == badgeColor;
 
   @override
   int get hashCode => Object.hash(
@@ -257,6 +290,9 @@ final class MobileSummaryItem {
     unread,
     pinned,
     agentName,
+    hostId,
+    hostName,
+    badgeColor,
   );
 }
 

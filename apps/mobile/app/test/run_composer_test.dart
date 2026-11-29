@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pigcode_client/host_rpc.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 import 'package:pigcode_mobile/mobile_command_journal.dart';
 import 'package:pigcode_mobile/run_command_journal.dart';

@@ -1,4 +1,3 @@
-import 'package:pigcode_client/host_rpc.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 import 'package:test/test.dart';
 
