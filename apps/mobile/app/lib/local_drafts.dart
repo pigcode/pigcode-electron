@@ -4,6 +4,7 @@ import 'package:pigcode_client/pigcode_client.dart';
 
 import 'attachments/attachment_cache.dart';
 import 'attachments/draft_attachment.dart';
+import 'host_scoped_id.dart';
 import 'mobile_secure_storage.dart';
 
 const _threadDraftPrefix = 'pigcode.mobile.thread-draft.v1.';
@@ -21,7 +22,8 @@ String? _computerKeyFromDraftKey(String key) {
   } else {
     return null;
   }
-  final dot = rest.lastIndexOf('.');
+  // computerKey 为不含 `.` 的 base64url 公钥或简单标识，按首个 `.` 切分可避免后缀含 `.` 时误解析。
+  final dot = rest.indexOf('.');
   return dot > 0 ? rest.substring(0, dot) : null;
 }
 
@@ -152,11 +154,35 @@ Future<void> clearDraftsOnInstall({AttachmentCacheStore? attachmentCache}) =>
           .clearAllAttachmentCaches();
     });
 
+/// 读取指定主机会话的本地文字草稿。
+Future<String> loadScopedThreadDraft(String computerKey, HostScopedId ref) =>
+    ThreadDraftStorage.scoped(computerKey, ref).read();
+
+/// 保存指定主机会话的本地文字草稿。
+Future<void> saveScopedThreadDraft(
+  String computerKey,
+  HostScopedId ref,
+  String text, {
+  String? previous,
+  AttachmentCacheStore? attachmentCache,
+}) => ThreadDraftStorage.scoped(
+  computerKey,
+  ref,
+  attachmentCache: attachmentCache,
+).save(text, previous: previous);
+
 class ThreadDraftStorage {
   ThreadDraftStorage(this._computerKey, String threadId, {this._attachmentCache})
     : _lease = ComputerStorageLease(_computerKey),
       _key =
           '$_threadDraftPrefix$_computerKey.${base64Url.encode(utf8.encode(threadId))}';
+
+  /// 按 [HostScopedId] 隔离跨主机草稿；本地主机沿用既有纯 `threadId` 键保持兼容。
+  ThreadDraftStorage.scoped(
+    String computerKey,
+    HostScopedId thread, {
+    AttachmentCacheStore? attachmentCache,
+  }) : this(computerKey, thread.storageKey, attachmentCache: attachmentCache);
 
   final String _computerKey;
   final AttachmentCacheStore? _attachmentCache;

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:pigcode_client/pigcode_client.dart';
 
+import 'host_scoped_id.dart';
 import 'mobile_secure_storage.dart';
 
 abstract interface class JournalCommand {
@@ -11,6 +12,10 @@ abstract interface class JournalCommand {
 }
 
 /// Stores commands that the user submitted and whose result is still unknown.
+///
+/// 键结构包含 `computerKey`、`deviceId` 与 base64url 编码后的会话存储键；
+/// 跨主机场景请使用 [MobileCommandJournal.scoped]，确保本地与远程同 `threadId` 互不冲突，
+/// 且 [clearForComputer] 会一次性清理该电脑下所有本地与远程主机的未决命令。
 class MobileCommandJournal<T extends JournalCommand> {
   MobileCommandJournal(
     MobileConnection connection,
@@ -20,6 +25,13 @@ class MobileCommandJournal<T extends JournalCommand> {
       _lease = ComputerStorageLease(connection.computer.computerKey),
       _threadPrefix =
           '${_computerPrefix(connection.computer.computerKey)}${connection.deviceId}.${base64Url.encode(utf8.encode(threadId))}.';
+
+  /// 按 [HostScopedId] 隔离跨主机命令日志；本地主机沿用既有纯 `threadId` 槽位保持兼容。
+  MobileCommandJournal.scoped(
+    MobileConnection connection,
+    HostScopedId thread,
+    T Function(String slot, Map<String, dynamic> data) decode,
+  ) : this(connection, thread.storageKey, decode);
 
   static const _prefix = 'pigcode.mobile.command.v1.';
   final String _computerKey;

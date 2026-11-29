@@ -7,16 +7,27 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 
+import 'host_scoped_id.dart';
 import 'mobile_secure_storage.dart';
 
 const offlineMaxEntries = 32;
+const _offlineMaxTimelines = offlineMaxEntries - 1;
 const offlineMaxEntryBytes = 256 * 1024;
 const offlineMaxBytes = 2 * 1024 * 1024;
 const _sidebarId = '';
 const _summaryId = '__summary__';
+const _hostsId = '__hosts__';
+const _hostSidebarPrefix = '__sidebar__:';
 const _keyPrefix = 'pigcode.mobile.offline-key.v1.';
 
-bool _isReservedCacheId(String id) => id == _sidebarId || id == _summaryId;
+bool _isReservedCacheId(String id) =>
+    id == _sidebarId ||
+    id == _summaryId ||
+    id == _hostsId ||
+    id.startsWith(_hostSidebarPrefix);
+
+String _hostSidebarKey(String hostId) =>
+    hostId == localHostId ? _sidebarId : '$_hostSidebarPrefix$hostId';
 
 final offlineCacheProvider = Provider<OfflineCacheStore>(
   (_) => OfflineCacheStore(directory: _applicationCache),
@@ -174,33 +185,95 @@ class ComputerOfflineCache {
   final OfflineCacheStore _store;
   final ComputerStorageLease _lease;
 
-  Future<SidebarSnapshot?> readSidebar() async {
-    final value = await _store._access(_lease, (book) => book.read(_sidebarId));
+  Future<SidebarSnapshot?> readSidebar() => loadHostSidebar(localHostId);
+
+  Future<void> saveSidebar(SidebarSnapshot snapshot) =>
+      saveHostSidebar(localHostId, snapshot);
+
+  /// 读取已缓存的多主机目录快照。
+  Future<MobileHostCatalog?> loadHostCatalog() async {
+    final value = await _store._access(_lease, (book) => book.read(_hostsId));
     if (value == null) return null;
-    return SidebarSnapshot(
-      projects: (value['projects'] as List)
-          .map(
-            (json) =>
-                MobileProjectSummary.fromJson(json as Map<String, dynamic>),
-          )
-          .toList(),
-      threads: (value['threads'] as List)
-          .map(
-            (json) =>
-                MobileThreadSummary.fromJson(json as Map<String, dynamic>),
-          )
-          .toList(),
-      syncedAt: DateTime.parse(value['syncedAt'] as String),
-    );
+    try {
+      return MobileHostCatalog.fromJson(value);
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    }
   }
 
-  Future<void> saveSidebar(SidebarSnapshot snapshot) async {
+  /// 加密保存多主机目录快照，并清理已从目录中移除的远程主机侧栏与时间线缓存。
+  Future<void> saveHostCatalog(MobileHostCatalog catalog) async {
     await _store._access(_lease, (book) {
-      final threads = snapshot.threads.map((thread) => thread.id).toSet();
-      book.removeWhere(
-        (id) => !_isReservedCacheId(id) && !threads.contains(id),
+      final activeHostIds = catalog.hosts.map((host) => host.id).toSet();
+      book.removeWhere((id) {
+        if (id.startsWith(_hostSidebarPrefix)) {
+          final hostId = id.substring(_hostSidebarPrefix.length);
+          return !activeHostIds.contains(hostId);
+        }
+        if (!_isReservedCacheId(id)) {
+          final scoped = HostScopedId.parseStorageKey(id);
+          return !scoped.isLocal && !activeHostIds.contains(scoped.hostId);
+        }
+        return false;
+      });
+      book.put(_hostsId, catalog.toJson());
+    });
+  }
+
+  /// 按 `hostId` 读取对应主机的侧栏快照；本地主机（[localHostId]）复用既有槽位。
+  Future<SidebarSnapshot?> loadHostSidebar(String hostId) async {
+    final value = await _store._access(
+      _lease,
+      (book) => book.read(_hostSidebarKey(hostId)),
+    );
+    if (value == null) return null;
+    try {
+      return SidebarSnapshot(
+        projects: (value['projects'] as List)
+            .map(
+              (json) =>
+                  MobileProjectSummary.fromJson(json as Map<String, dynamic>),
+            )
+            .toList(),
+        threads: (value['threads'] as List)
+            .map(
+              (json) =>
+                  MobileThreadSummary.fromJson(json as Map<String, dynamic>),
+            )
+            .toList(),
+        syncedAt: DateTime.parse(value['syncedAt'] as String),
       );
-      book.put(_sidebarId, _boundedSidebar(snapshot));
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    }
+  }
+
+  /// 按 `hostId` 保存侧栏快照，并仅裁剪该主机下已消失的会话时间线，不误删其他主机缓存。
+  Future<void> saveHostSidebar(String hostId, SidebarSnapshot snapshot) async {
+    await _store._access(_lease, (book) {
+      final threadIds = snapshot.threads.map((thread) => thread.id).toSet();
+      book.removeWhere((id) {
+        if (_isReservedCacheId(id)) return false;
+        final scoped = HostScopedId.parseStorageKey(id);
+        return scoped.hostId == hostId && !threadIds.contains(scoped.id);
+      });
+      book.put(_hostSidebarKey(hostId), _boundedSidebar(snapshot));
+    });
+  }
+
+  /// 移除指定主机的侧栏快照及其对应的离线时间线。
+  Future<void> removeHostSidebar(String hostId) async {
+    await _store._access(_lease, (book) {
+      final sidebarKey = _hostSidebarKey(hostId);
+      book.removeWhere((id) {
+        if (id == sidebarKey) return true;
+        if (_isReservedCacheId(id)) return false;
+        return HostScopedId.parseStorageKey(id).hostId == hostId;
+      });
     });
   }
 
@@ -256,6 +329,17 @@ class ComputerOfflineCache {
       (book) => book.put(threadId, _boundedTimeline(snapshot, syncedAt)),
     );
   }
+
+  /// 按 [HostScopedId] 读取对应主机会话的离线时间线。
+  Future<CachedTimeline?> loadScopedTimeline(HostScopedId ref) =>
+      readTimeline(ref.storageKey);
+
+  /// 按 [HostScopedId] 保存对应主机会话的离线时间线。
+  Future<void> saveScopedTimeline(
+    HostScopedId ref,
+    TimelineSnapshot snapshot,
+    DateTime syncedAt,
+  ) => saveTimeline(ref.storageKey, snapshot, syncedAt);
 }
 
 Map<String, Object?> _boundedSidebar(SidebarSnapshot snapshot) {
@@ -358,15 +442,19 @@ class _CacheBook {
 
   void put(String id, Map<String, dynamic> data) {
     if (_jsonBytes(data) > offlineMaxEntryBytes) return;
+    final previousEntries = Map.of(_entries);
+    final previousClock = _clock;
     _entries[id] = (touched: ++_clock, data: data);
     final oldest =
         _entries.entries
-            .where((entry) => !_isReservedCacheId(entry.key))
+            .where((entry) => !_isReservedCacheId(entry.key) && entry.key != id)
             .toList()
           ..sort((a, b) => a.value.touched.compareTo(b.value.touched));
+    var nonReservedCount = oldest.length + (_isReservedCacheId(id) ? 0 : 1);
     var bytes = _jsonBytes(toJson()) + 64;
     for (final entry in oldest) {
-      if (_entries.length <= offlineMaxEntries && bytes <= offlineMaxBytes) {
+      if (nonReservedCount <= _offlineMaxTimelines &&
+          bytes <= offlineMaxBytes) {
         break;
       }
       bytes -=
@@ -377,6 +465,37 @@ class _CacheBook {
           }) +
           1;
       _entries.remove(entry.key);
+      nonReservedCount--;
+    }
+    if (bytes > offlineMaxBytes) {
+      // 极端场景下若全部旧时间线清空后仍超出总预算，仅按写入顺序裁剪最旧的远程侧栏，
+      // 确保新写入项不被自我淘汰且加密文件体积始终满足 offlineMaxBytes。
+      final oldestRemoteSidebars =
+          _entries.entries
+              .where(
+                (entry) =>
+                    entry.key.startsWith(_hostSidebarPrefix) && entry.key != id,
+              )
+              .toList()
+            ..sort((a, b) => a.value.touched.compareTo(b.value.touched));
+      for (final entry in oldestRemoteSidebars) {
+        if (bytes <= offlineMaxBytes) break;
+        bytes -=
+            _jsonBytes({
+              'id': entry.key,
+              'touched': entry.value.touched,
+              'data': entry.value.data,
+            }) +
+            1;
+        _entries.remove(entry.key);
+      }
+      if (_jsonBytes(toJson()) + 64 > offlineMaxBytes) {
+        _entries
+          ..clear()
+          ..addAll(previousEntries);
+        _clock = previousClock;
+        return;
+      }
     }
     changed = true;
   }
