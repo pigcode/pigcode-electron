@@ -24,7 +24,8 @@ import { MobileComposerCommands, mobileComposerRequests } from "./composer-comma
 import { MobileComputerSummary, mobileSummaryRequests } from "./computer-summary"
 import { MobileDraftCommands, mobileDraftRequests } from "./draft-commands"
 import { MobileMentionCommands, mobileMentionRequests } from "./mentions"
-import { fingerprint, type PairedDevices } from "./paired-devices"
+import type { MobileDeviceAccess } from "./mobile-device-access"
+import { fingerprint, pairedDeviceId } from "./paired-devices"
 import { MobilePreview, mobilePreviewRequests } from "./preview"
 import { MobilePluginManage, mobilePluginRequests } from "./plugin-manage"
 import {
@@ -46,6 +47,7 @@ export interface MobileSession {
   computerKey: Buffer
   computerName: string
   deviceKey: string
+  access?: MobileDeviceAccess | undefined
   features: readonly string[]
   relayRevision(): string | undefined
   configureReminders?(settings: MobileReminderSettings): Promise<boolean>
@@ -94,20 +96,20 @@ export class MobileDomainRouter {
     private readonly ctx: Context,
     feed: ThreadFeed,
     transport: HostTransport,
-    private readonly devices: PairedDevices,
+    private readonly access: MobileDeviceAccess,
     private readonly session: MobileSession,
     isActive: () => boolean,
     private readonly requirePairedDevice: () => void,
   ) {
-    this.receipts = new MobileCommandReceipts(ctx.storage.receipts, session.deviceKey)
+    const ownerKey = access.receiptOwnerKey
+    this.receipts = new MobileCommandReceipts(ctx.storage.receipts, ownerKey)
     this.changes = new MobileRunChanges(ctx)
     const canQueue = session.features.includes("queue.write")
     const canComposer = session.features.includes("composer.controls")
     const canAttachments = session.features.includes("composer.attachments")
     this.commands = new MobileRunCommands(
       ctx,
-      devices,
-      session.deviceKey,
+      this.access,
       this.receipts,
       canQueue,
       canComposer,
@@ -115,18 +117,13 @@ export class MobileDomainRouter {
     )
     this.drafts = new MobileDraftCommands(
       ctx,
-      devices,
-      session.deviceKey,
+      this.access,
       this.receipts,
       canComposer,
       canAttachments,
       session.features.includes("projects.worktrees"),
     )
-    this.requests = new MobileRequestCommands(
-      ctx,
-      this.receipts,
-      "device:" + fingerprint(Buffer.from(session.deviceKey, "base64url")),
-    )
+    this.requests = new MobileRequestCommands(ctx, this.receipts, this.access.actorId)
     this.timeline = new MobileTimelineSession(
       ctx,
       (message) => transport.send(message),
@@ -147,15 +144,15 @@ export class MobileDomainRouter {
       canAttachments,
     )
     this.mentions = new MobileMentionCommands(ctx, requirePairedDevice)
-    this.attachments = new MobileAttachments(ctx, session.deviceKey, requirePairedDevice)
+    this.attachments = new MobileAttachments(ctx, ownerKey, requirePairedDevice)
     this.workbench = new MobileWorkbench(ctx, requirePairedDevice)
-    this.workbenchWrite = new MobileWorkbenchWrite(ctx, session.deviceKey, requirePairedDevice, {
+    this.workbenchWrite = new MobileWorkbenchWrite(ctx, ownerKey, requirePairedDevice, {
       supportsProjectWorktrees: session.features.includes("projects.worktrees"),
     })
-    this.preview = new MobilePreview(ctx, session.deviceKey, requirePairedDevice)
+    this.preview = new MobilePreview(ctx, ownerKey, requirePairedDevice)
     this.terminal = new MobileTerminalSession(
       ctx,
-      session.deviceKey,
+      ownerKey,
       (message) => {
         if (isActive()) transport.send(message)
       },
@@ -188,10 +185,13 @@ export class MobileDomainRouter {
     }
     if (request.method === methods.status && this.session.features.includes("connection.status")) {
       params(mobileStatusParamsSchema, request.params)
+      const deviceId = this.access.actorId.startsWith("device:")
+        ? this.access.actorId.slice("device:".length)
+        : pairedDeviceId(this.session.deviceKey)
       return mobileStatusResultSchema.parse({
         computerId: fingerprint(this.session.computerKey),
         computerName: this.session.computerName,
-        deviceId: fingerprint(Buffer.from(this.session.deviceKey, "base64url")),
+        deviceId,
       })
     }
     if (
@@ -323,7 +323,7 @@ export class MobileDomainRouter {
         request.method,
         request.params,
         (threadId) => requireMobileThread(this.ctx, threadId),
-        this.devices.queueSource(this.session.deviceKey),
+        this.access.queueSource(),
       )
       return canAttachments ? result : stripQueueAttachments(result)
     }

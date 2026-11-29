@@ -42,6 +42,8 @@ export interface StartRunResult {
 /** run 的可选参数；effort 只作用于本次 run。 */
 export interface RunAdmission {
   deviceKey?: string
+  /** 待发队列校验使用的已配对设备公钥；桌面代理手机子会话时与附件/回执归属键不同。 */
+  queueDeviceKey?: string
   authorizationId?: string
   isAuthorized?: () => boolean
   runId?: string

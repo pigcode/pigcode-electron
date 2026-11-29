@@ -111,8 +111,9 @@ export class MessageQueue {
     }
     if (messages.length >= messageLimit) throw new QueueOperationError("QUEUE_LIMIT")
     if (text.length > textLimit) throw new QueueOperationError("QUEUE_TEXT_TOO_LONG")
-    const source = admission?.deviceKey
-      ? { deviceKey: admission.deviceKey, authorizationId: admission.authorizationId ?? "legacy" }
+    const sourceDeviceKey = admission?.queueDeviceKey || admission?.deviceKey
+    const source = sourceDeviceKey
+      ? { deviceKey: sourceDeviceKey, authorizationId: admission?.authorizationId ?? "legacy" }
       : undefined
     const result = this.change(threadId, () => {
       let persistedOptions = savedOptions

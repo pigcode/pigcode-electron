@@ -54,6 +54,10 @@ export type MobileErrorCode =
   | "PLUGIN_BUILTIN_IMMUTABLE"
   | "PLUGIN_CONFLICT"
   | "PLUGIN_ACTION_FAILED"
+  | "HOST_NOT_FOUND"
+  | "HOST_OFFLINE"
+  | "HOST_UPDATE_REQUIRED"
+  | "HOST_BUSY"
 
 export const mobileErrorMessages: Record<MobileErrorCode, string> = {
   METHOD_NOT_AVAILABLE: "手机端暂时无法使用此操作。",
@@ -111,12 +115,17 @@ export const mobileErrorMessages: Record<MobileErrorCode, string> = {
   PLUGIN_BUILTIN_IMMUTABLE: "内置插件不能卸载，只能停用。",
   PLUGIN_CONFLICT: "插件提供的服务与已启用的插件冲突。",
   PLUGIN_ACTION_FAILED: "插件操作失败，请检查网络或电脑端日志。",
+  HOST_NOT_FOUND: "这台电脑未配置目标远程主机。",
+  HOST_OFFLINE: "目标远程主机当前离线，请确认主机在线后重试。",
+  HOST_UPDATE_REQUIRED: "目标远程主机版本过旧，请先更新该主机上的 Pigcode。",
+  HOST_BUSY: "目标远程主机的手机连接已满，请稍后重试。",
 }
 
 export class MobileRequestError extends Error {
   constructor(
     readonly code: MobileErrorCode,
     message?: string,
+    readonly retryable?: boolean,
   ) {
     super(message?.trim() ? message.trim() : mobileErrorMessages[code])
   }

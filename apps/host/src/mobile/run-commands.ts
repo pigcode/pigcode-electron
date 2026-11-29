@@ -14,7 +14,7 @@ import { RunAlreadyActiveError, RunQueueFullError } from "../agents/errors"
 import { QueueOperationError } from "../agents/message-queue"
 import { RunStore } from "../storage/run-store"
 import { commandBinding, requireMobileThread, type MobileCommandReceipts } from "./command-receipts"
-import type { PairedDevices } from "./paired-devices"
+import type { MobileDeviceAccess } from "./mobile-device-access"
 import { mobileParams, MobileRequestError } from "./request-error"
 
 export const mobileRunCommandRequests: ReadonlySet<string> = new Set([
@@ -32,8 +32,7 @@ export class MobileRunCommands {
 
   constructor(
     private readonly ctx: Context,
-    private readonly devices: PairedDevices,
-    private readonly deviceKey: string,
+    private readonly access: MobileDeviceAccess,
     private readonly receipts: MobileCommandReceipts,
     private readonly supportsQueue: boolean,
     private readonly supportsComposerControls = false,
@@ -107,7 +106,7 @@ export class MobileRunCommands {
     }
 
     try {
-      const source = this.devices.queueSource(this.deviceKey)
+      const source = this.access.queueSource()
       const options = {
         ...(effort ? { effort } : {}),
         ...(fast ? { fast: true } : {}),
@@ -122,9 +121,16 @@ export class MobileRunCommands {
           : {}),
         ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
         admission: {
-          deviceKey: this.deviceKey,
-          ...(source ? { authorizationId: source.authorizationId } : {}),
-          isAuthorized: this.devices.runAuthorization(this.deviceKey),
+          deviceKey: this.access.receiptOwnerKey,
+          ...(source
+            ? {
+                ...(source.deviceKey !== this.access.receiptOwnerKey
+                  ? { queueDeviceKey: source.deviceKey }
+                  : {}),
+                authorizationId: source.authorizationId,
+              }
+            : {}),
+          isAuthorized: this.access.runAuthorization(),
           recordReceipt: (runId: string, queuedMessageId?: string) => {
             this.receipts.record(
               {

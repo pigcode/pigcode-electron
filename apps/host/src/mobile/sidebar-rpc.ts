@@ -29,6 +29,7 @@ import { QueueOperationError } from "../agents/message-queue"
 import { AttachmentError } from "../services/attachments"
 import type { PairedDevices } from "./paired-devices"
 import { requireMobileThread } from "./command-receipts"
+import { createDirectMobileDeviceAccess, type MobileDeviceAccess } from "./mobile-device-access"
 import { mobileErrorMessages, mobileParams as params, MobileRequestError } from "./request-error"
 import { MobileDomainRouter, UNHANDLED_MOBILE_REQUEST, type MobileSession } from "./sidebar-domains"
 
@@ -79,6 +80,7 @@ function threadSummary(thread: Thread, includeReadTarget: boolean): MobileThread
 
 /** Mobile allowlist. It never dispatches through the desktop RPC server. */
 export class MobileSidebarRpc {
+  private readonly access: MobileDeviceAccess
   private readonly domains: MobileDomainRouter
   private active = false
   private stopMessages: (() => void) | undefined
@@ -94,11 +96,12 @@ export class MobileSidebarRpc {
     private readonly devices: PairedDevices,
     private readonly session: MobileSession,
   ) {
+    this.access = session.access ?? createDirectMobileDeviceAccess(devices, session.deviceKey)
     this.domains = new MobileDomainRouter(
       ctx,
       feed,
       transport,
-      devices,
+      this.access,
       session,
       () => this.active,
       () => this.requirePairedDevice(),
@@ -170,10 +173,14 @@ export class MobileSidebarRpc {
       if (code === "COMMAND_FAILED") console.error("[host] mobile request failed", error)
       const messageText =
         error instanceof MobileRequestError ? error.message : mobileErrorMessages[code]
+      const retryable =
+        error instanceof MobileRequestError && error.retryable !== undefined
+          ? error.retryable
+          : code === "COMMAND_FAILED"
       response = rpcFailureSchema.parse({
         jsonrpc: "2.0",
         id,
-        error: { code, message: messageText, retryable: code === "COMMAND_FAILED" },
+        error: { code, message: messageText, retryable },
       })
     }
     if (this.active) this.transport.send(response)
@@ -227,7 +234,7 @@ export class MobileSidebarRpc {
   }
 
   private requirePairedDevice(): void {
-    if (!this.devices.find(this.session.deviceKey)) throw new MobileRequestError("DEVICE_REVOKED")
+    if (!this.access.isAuthorized()) throw new MobileRequestError("DEVICE_REVOKED")
   }
 
   private projectRows() {

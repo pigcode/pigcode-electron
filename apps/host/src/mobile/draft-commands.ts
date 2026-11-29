@@ -16,7 +16,7 @@ import { RunQueueFullError, RunSelectionUnavailableError } from "../agents/error
 import type { PigcodeDatabase } from "../storage/database"
 import { commandBinding, requireMobileThread, type MobileCommandReceipts } from "./command-receipts"
 import { draftModels, draftOptions } from "./draft-catalog"
-import type { PairedDevices } from "./paired-devices"
+import type { MobileDeviceAccess } from "./mobile-device-access"
 import { mobileParams, MobileRequestError, mobileWorktreeError } from "./request-error"
 
 export const mobileDraftRequests: ReadonlySet<string> = new Set(Object.values(methods))
@@ -28,8 +28,7 @@ const preparingDrafts = new WeakMap<
 export class MobileDraftCommands {
   constructor(
     private readonly ctx: Context,
-    private readonly devices: PairedDevices,
-    private readonly deviceKey: string,
+    private readonly access: MobileDeviceAccess,
     private readonly receipts: MobileCommandReceipts,
     private readonly supportsComposerControls = false,
     private readonly supportsAttachments = false,
@@ -88,12 +87,12 @@ export class MobileDraftCommands {
 
   private async create(input: MobileDraftCreateParams): Promise<MobileDraftReceipt> {
     if (!input.worktree && !input.worktreeId) return this.createOnce(input)
-    const permit = this.devices.runAuthorization(this.deviceKey)
+    const permit = this.access.runAuthorization()
     if (!permit()) throw new MobileRequestError("DEVICE_REVOKED")
     const db = this.ctx.storage.db
     const pending = preparingDrafts.get(db) ?? new Map()
     preparingDrafts.set(db, pending)
-    const key = `${this.deviceKey}:${input.commandId}`
+    const key = `${this.access.receiptOwnerKey}:${input.commandId}`
     const binding = commandBinding(input)
     const previous = pending.get(key)
     if (previous) {
@@ -124,7 +123,7 @@ export class MobileDraftCommands {
     worktree,
     worktreeId,
   }: MobileDraftCreateParams): Promise<MobileDraftReceipt> {
-    const permit = this.devices.runAuthorization(this.deviceKey)
+    const permit = this.access.runAuthorization()
     const extras: Record<string, unknown> = {}
     if (effort !== undefined) extras.effort = effort
     if (fast !== undefined) extras.fast = fast
@@ -229,7 +228,7 @@ export class MobileDraftCommands {
           },
           text,
           {
-            deviceKey: this.deviceKey,
+            deviceKey: this.access.receiptOwnerKey,
             isAuthorized: permit,
             recordReceipt: (runId) => {
               const thread = this.ctx.threads.get(threadId)!
