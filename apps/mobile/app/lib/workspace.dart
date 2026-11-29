@@ -6,6 +6,8 @@ import 'package:pigcode_client/pigcode_client.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
 import 'app_theme.dart';
+import 'host_scoped_id.dart';
+import 'logical_projects.dart';
 import 'manage/agent_manage_screen.dart';
 import 'manage/manage_utils.dart';
 import 'manage/plugin_manage_screen.dart';
@@ -15,16 +17,19 @@ import 'manage/project_worktrees.dart';
 import 'manage/schedule_manage_screen.dart';
 import 'manage/settings_hub_screen.dart';
 import 'mobile_glass.dart';
+import 'mobile_reminders.dart';
 import 'mobile_sheet.dart';
 import 'mobile_status_dot.dart';
 import 'mobile_surfaces.dart';
 import 'multi_computer_summary.dart';
+import 'multi_host_workspace.dart';
 import 'new_thread_draft.dart';
 import 'new_thread_draft_state.dart';
 import 'offline_cache.dart';
 import 'preview/preview_tab.dart';
 import 'preview/preview_webview_screen.dart';
 import 'share/share_receiver.dart';
+import 'sidebar_host_widgets.dart';
 import 'sidebar_menu.dart';
 import 'terminal/mobile_terminal_screen.dart';
 import 'theme_colors.dart';
@@ -61,74 +66,6 @@ String compactConnectionBadgeLabel(String? connectionLabel) {
   };
 }
 
-typedef _WorkspaceData = ({
-  SidebarSnapshot? snapshot,
-  bool online,
-  String? error,
-});
-
-final _workspaceProvider = NotifierProvider.autoDispose
-    .family<_WorkspaceController, _WorkspaceData, MobileConnection>(
-      _WorkspaceController.new,
-    );
-
-class _WorkspaceController extends Notifier<_WorkspaceData> {
-  _WorkspaceController(this.connection);
-  final MobileConnection connection;
-  MobileSidebar? _sidebar;
-  StreamSubscription<SidebarSnapshot>? _subscription;
-  bool _loading = false;
-
-  @override
-  _WorkspaceData build() {
-    ref.onDispose(() => unawaited(_subscription?.cancel()));
-    unawaited(Future<void>.microtask(refresh));
-    unawaited(
-      connection.done.then((_) {
-        if (ref.mounted) {
-          state = (snapshot: state.snapshot, online: false, error: state.error);
-        }
-      }),
-    );
-    return (snapshot: null, online: true, error: null);
-  }
-
-  Future<void> refresh() async {
-    if (!ref.mounted || _loading) return;
-    _loading = true;
-    state = (snapshot: state.snapshot, online: state.online, error: null);
-    try {
-      if (_sidebar case final sidebar?) {
-        await sidebar.refresh();
-        return;
-      }
-      final sidebar = await connection.openSidebar();
-      if (!ref.mounted) return;
-      _sidebar = sidebar;
-      _subscription = sidebar.updates.listen((snapshot) {
-        if (ref.mounted) {
-          state = (snapshot: snapshot, online: state.online, error: null);
-        }
-      }, onError: _failed);
-      state = (snapshot: sidebar.snapshot, online: state.online, error: null);
-    } catch (error) {
-      _failed(error);
-    } finally {
-      _loading = false;
-    }
-  }
-
-  void _failed(Object error) {
-    if (!ref.mounted) return;
-    final message = switch (error) {
-      MobileRpcFailure(:final problem) => problem.message,
-      ConnectionFailure(code: 'update-desktop') => '请更新电脑上的 Pigcode 后查看会话。',
-      _ => '暂时无法读取电脑上的会话。',
-    };
-    state = (snapshot: state.snapshot, online: state.online, error: message);
-  }
-}
-
 typedef OpenThreadRequest = ({
   int id,
   String threadId,
@@ -153,8 +90,12 @@ class MobileWorkspace extends ConsumerStatefulWidget {
     this.openThreadRequest,
     this.openDraftTransfer,
     this.liveShare,
+    this.initialThreadRef,
+    this.initialThreadId,
     this.onVisibleThread,
+    this.onVisibleThreadScoped,
     this.onActiveTargetChanged,
+    this.onActiveHostChanged,
     this.onSidebarChanged,
     this.openExternalUrl,
     this.previewWebViewBuilder,
@@ -178,9 +119,14 @@ class MobileWorkspace extends ConsumerStatefulWidget {
   final OpenThreadRequest? openThreadRequest;
   final DraftHostTransfer? openDraftTransfer;
   final LiveShareInjection? liveShare;
+  final HostScopedId? initialThreadRef;
+  final String? initialThreadId;
   final ValueChanged<String?>? onVisibleThread;
+  final ValueChanged<HostScopedId?>? onVisibleThreadScoped;
   final ValueChanged<({String? threadId, bool draftOpen})>?
   onActiveTargetChanged;
+  final ValueChanged<({MobileHostDescriptor? host, MobileHostScope? scope})>?
+  onActiveHostChanged;
   final ValueChanged<SidebarSnapshot?>? onSidebarChanged;
   final ExternalUrlOpener? openExternalUrl;
   final PreviewWebViewBuilder? previewWebViewBuilder;
@@ -204,9 +150,11 @@ class MobileWorkspace extends ConsumerStatefulWidget {
 }
 
 class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
-  SidebarSnapshot? _lastSidebar;
+  MultiHostWorkspaceData? _lastMultiHost;
   SidebarSnapshot? _reportedSidebar;
   final Map<String, List<String>> _timelinePreviewUrls = {};
+  final Map<String, HostScopedConnection> _scopedConnections = {};
+  MobileConnection? _scopedConnectionOwner;
   late final ValueNotifier<MobileConnection?> _connectionNotifier =
       ValueNotifier<MobileConnection?>(
         widget.connected ? widget.connection : null,
@@ -214,6 +162,10 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
   bool _loadingCache = false;
   int _openThreadSeq = 0;
   OpenThreadRequest? _pendingOpenThread;
+  HostScopedId? _selectedThreadRef;
+  ({MobileHostDescriptor? host, MobileHostScope? scope})? _reportedActiveHost;
+
+  SidebarSnapshot? get _lastSidebar => _lastMultiHost?.localSnapshot;
 
   void _syncConnectionNotifier(MobileConnection? next) {
     if (identical(_connectionNotifier.value, next)) return;
@@ -224,18 +176,69 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     });
   }
 
+  MobileConnection? _connectionForHost(
+    MobileConnection? connection,
+    String hostId,
+    MobileHostDescriptor? host,
+  ) {
+    if (connection == null) return null;
+    if (hostId == localHostId) return connection;
+    if (!identical(_scopedConnectionOwner, connection)) {
+      _scopedConnections.clear();
+      _scopedConnectionOwner = connection;
+    }
+    final existing = _scopedConnections[hostId];
+    if (existing != null && !existing.scope.isDisposed) {
+      return existing;
+    }
+    final scope = hostScopeFor(connection, hostId);
+    if (scope == null) return null;
+    final wrapped = HostScopedConnection(
+      parent: connection,
+      scope: scope,
+      host: host,
+    );
+    _scopedConnections[hostId] = wrapped;
+    return wrapped;
+  }
+
+  void _reportActiveHostIfChanged(
+    MobileConnection? connection,
+    MultiHostWorkspaceData? multiHost,
+  ) {
+    if (widget.onActiveHostChanged == null) return;
+    final hostId = _selectedThreadRef?.hostId ?? localHostId;
+    final next = (
+      host: multiHost?.hostOf(hostId),
+      scope: hostScopeFor(connection, hostId),
+    );
+    if (_reportedActiveHost?.host == next.host &&
+        identical(_reportedActiveHost?.scope, next.scope)) {
+      return;
+    }
+    _reportedActiveHost = next;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          _reportedActiveHost?.host == next.host &&
+          identical(_reportedActiveHost?.scope, next.scope)) {
+        widget.onActiveHostChanged?.call(next);
+      }
+    });
+  }
+
   @override
   void dispose() {
+    _scopedConnections.clear();
     _connectionNotifier.dispose();
     super.dispose();
   }
 
   void _reportSidebarIfChanged() {
-    if (identical(_reportedSidebar, _lastSidebar) ||
+    final snapshot = _lastSidebar;
+    if (identical(_reportedSidebar, snapshot) ||
         widget.onSidebarChanged == null) {
       return;
     }
-    final snapshot = _lastSidebar;
     _reportedSidebar = snapshot;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && identical(_reportedSidebar, snapshot)) {
@@ -247,6 +250,11 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
   @override
   void initState() {
     super.initState();
+    _selectedThreadRef =
+        widget.initialThreadRef ??
+        (widget.initialThreadId != null
+            ? HostScopedId.local(widget.initialThreadId!)
+            : null);
     if (widget.openThreadRequest case final req?) {
       _pendingOpenThread = (
         id: ++_openThreadSeq,
@@ -261,8 +269,12 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
   @override
   void didUpdateWidget(covariant MobileWorkspace oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.connection, widget.connection)) {
+      _scopedConnections.clear();
+      _scopedConnectionOwner = widget.connection;
+    }
     if (!identical(oldWidget.cache, widget.cache)) {
-      _lastSidebar = null;
+      _lastMultiHost = null;
       _restoreSidebar();
     }
     if (widget.openThreadRequest != null &&
@@ -281,11 +293,16 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     final cache = widget.cache;
     _loadingCache = cache != null;
     if (cache == null) return;
+    final fallbackName =
+        widget.connection?.computerName ?? widget.computer?.name ?? '电脑';
     unawaited(
-      cache.readSidebar().catchError((Object _) => null).then((snapshot) {
+      loadCachedMultiHostWorkspace(
+        cache,
+        fallbackComputerName: fallbackName,
+      ).catchError((Object _) => null).then((restored) {
         if (!mounted || !identical(widget.cache, cache)) return;
         setState(() {
-          _lastSidebar ??= snapshot;
+          _lastMultiHost ??= restored;
           _loadingCache = false;
         });
       }),
@@ -442,28 +459,162 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     );
   }
 
+  Future<void> _renameProjectOnHost(
+    BuildContext viewContext, {
+    required String hostId,
+    required MobileProjectSummary project,
+    required MobileConnection? activeConnection,
+    required MobileHostDescriptor? host,
+    required VoidCallback? refreshWorkspace,
+  }) async {
+    final targetConn = _connectionForHost(activeConnection, hostId, host);
+    if (targetConn == null) return;
+    final nextName = await showRenameProjectDialog(
+      viewContext,
+      currentName: project.name,
+    );
+    if (nextName == null || nextName == project.name || !viewContext.mounted) {
+      return;
+    }
+    try {
+      await targetConn.projects.rename(projectId: project.id, name: nextName);
+      if (!viewContext.mounted) return;
+      ScaffoldMessenger.maybeOf(
+        viewContext,
+      )?.showSnackBar(const SnackBar(content: Text('项目已重命名')));
+      refreshWorkspace?.call();
+    } catch (error) {
+      if (!viewContext.mounted) return;
+      ScaffoldMessenger.maybeOf(
+        viewContext,
+      )?.showSnackBar(SnackBar(content: Text(manageErrorMessage(error))));
+    }
+  }
+
+  Future<void> _removeProjectOnHost(
+    BuildContext viewContext, {
+    required String hostId,
+    required MobileProjectSummary project,
+    required MobileConnection? activeConnection,
+    required MobileHostDescriptor? host,
+    required VoidCallback? refreshWorkspace,
+  }) async {
+    final targetConn = _connectionForHost(activeConnection, hostId, host);
+    if (targetConn == null) return;
+    final confirmed = await confirmRemoveProjectDialog(
+      viewContext,
+      projectName: project.name,
+    );
+    if (!confirmed || !viewContext.mounted) return;
+    try {
+      await targetConn.projects.remove(projectId: project.id);
+      if (!viewContext.mounted) return;
+      ScaffoldMessenger.maybeOf(
+        viewContext,
+      )?.showSnackBar(SnackBar(content: Text('已移除项目「${project.name}」')));
+      refreshWorkspace?.call();
+    } catch (error) {
+      if (!viewContext.mounted) return;
+      ScaffoldMessenger.maybeOf(
+        viewContext,
+      )?.showSnackBar(SnackBar(content: Text(manageErrorMessage(error))));
+    }
+  }
+
+  Future<void> _manageWorktreesOnHost(
+    BuildContext viewContext, {
+    required String hostId,
+    required MobileProjectSummary project,
+    required MobileConnection? activeConnection,
+    required MobileHostDescriptor? host,
+    required String fallbackComputerName,
+  }) async {
+    final computer = widget.computer;
+    if (hostId == localHostId) {
+      await showProjectWorktrees(
+        viewContext,
+        connectionListenable: _connectionNotifier,
+        projectId: project.id,
+        projectName: project.name,
+        computerName: fallbackComputerName,
+        computerKey: computer?.computerKey,
+        hosts: widget.computers,
+        connectHost: widget.connectWorktreeHost,
+      );
+      return;
+    }
+    final scopedConn = _connectionForHost(activeConnection, hostId, host);
+    if (scopedConn == null) return;
+    final scopedNotifier = ValueNotifier<MobileConnection?>(scopedConn);
+    void syncScopedConnection() {
+      final liveConn = _connectionNotifier.value;
+      scopedNotifier.value = liveConn == null
+          ? null
+          : _connectionForHost(
+              liveConn,
+              hostId,
+              _lastMultiHost?.hostOf(hostId) ?? host,
+            );
+    }
+
+    _connectionNotifier.addListener(syncScopedConnection);
+    try {
+      await showProjectWorktrees(
+        viewContext,
+        connectionListenable: scopedNotifier,
+        projectId: project.id,
+        projectName: project.name,
+        computerName: host?.name ?? fallbackComputerName,
+        computerKey: computer?.computerKey,
+        hosts: widget.computers,
+        connectHost: widget.connectWorktreeHost,
+      );
+    } finally {
+      _connectionNotifier.removeListener(syncScopedConnection);
+      scopedNotifier.dispose();
+    }
+  }
+
+  MultiHostWorkspaceData _mergeMultiHostPreservingLoading(
+    MultiHostWorkspaceData live,
+    MultiHostWorkspaceData? previous,
+  ) {
+    if (previous == null) return live;
+    Map<String, MultiHostSidebarEntry>? merged;
+    for (final entry in live.entriesByHost.entries) {
+      final current = entry.value;
+      if (current.loading && current.snapshot == null) {
+        final prevSnapshot = previous.entryOf(entry.key)?.snapshot;
+        if (prevSnapshot != null) {
+          merged ??= Map<String, MultiHostSidebarEntry>.of(live.entriesByHost);
+          merged[entry.key] = current.copyWith(snapshot: prevSnapshot);
+        }
+      }
+    }
+    return merged == null ? live : live.copyWith(entriesByHost: merged);
+  }
+
   @override
   Widget build(BuildContext context) {
     final connection = widget.connection;
-    final provider = connection == null ? null : _workspaceProvider(connection);
+    final provider = connection == null
+        ? null
+        : multiHostWorkspaceProvider((
+            connection: connection,
+            cache: widget.cache,
+          ));
     final data = provider == null ? null : ref.watch(provider);
-    final connected = widget.connected && data?.online == true;
-    final online = connected && data?.snapshot != null;
-    if (online) _lastSidebar = data!.snapshot;
+    final connected = widget.connected && (data == null || data.online);
+    final online = connected && data != null && data.hasAnySnapshot;
+    final mergedLive = online
+        ? _mergeMultiHostPreservingLoading(data, _lastMultiHost)
+        : null;
+    if (mergedLive != null) _lastMultiHost = mergedLive;
+    final activeMultiHost =
+        mergedLive ??
+        _lastMultiHost?.asOffline(error: connected ? data?.error : null);
     _reportSidebarIfChanged();
-    if (provider != null) {
-      ref.listen(provider, (previous, next) {
-        final snapshot = next.snapshot;
-        final cache = widget.cache;
-        if (snapshot != null &&
-            cache != null &&
-            widget.connected &&
-            next.online &&
-            !identical(snapshot, previous?.snapshot)) {
-          unawaited(cache.saveSidebar(snapshot).catchError((Object _) {}));
-        }
-      });
-    }
+    _reportActiveHostIfChanged(connected ? connection : null, activeMultiHost);
     final draftLink = online && connection?.supportsDraftCommands == true
         ? connection
         : null;
@@ -474,26 +625,40 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     final canOpenWorkbench = online && (supportsWorkbench || supportsPreview);
     final canOpenTerminal = online && supportsTerminal;
     final canManageProjects = online && supportsProjectManage;
+    final canManageWorktrees =
+        online && connectionSupportsProjectWorktrees(connection);
     _syncConnectionNotifier(connected ? connection : null);
     final computer = widget.computer;
     final computerName = connection?.computerName ?? computer?.name ?? '电脑';
     final localDrafts = computer != null && widget.deviceId != null;
-    final manageWorktrees =
-        online && connectionSupportsProjectWorktrees(connection)
+    final refreshWorkspace = provider != null
+        ? () => unawaited(ref.read(provider.notifier).refresh())
+        : null;
+    final manageWorktrees = canManageWorktrees
         ? (BuildContext viewContext, MobileProjectSummary project) =>
-              showProjectWorktrees(
+              _manageWorktreesOnHost(
                 viewContext,
-                connectionListenable: _connectionNotifier,
-                projectId: project.id,
-                projectName: project.name,
-                computerName: computerName,
-                computerKey: computer?.computerKey,
-                hosts: widget.computers,
-                connectHost: widget.connectWorktreeHost,
+                hostId: localHostId,
+                project: project,
+                activeConnection: connection ?? _connectionNotifier.value,
+                host: activeMultiHost?.hostOf(localHostId),
+                fallbackComputerName: computerName,
               )
         : null;
+    MobileSidebarCommands? resolveCommandsForHost(String hostId) {
+      if (!online || connection == null) return null;
+      if (activeMultiHost != null && activeMultiHost.isMultiHost) {
+        final host = activeMultiHost.hostOf(hostId);
+        if (host == null || !host.isInteractive) return null;
+      }
+      return sidebarCommandsForHost(connection, hostId);
+    }
+
     return WorkspaceView(
       snapshot: _lastSidebar,
+      multiHost: activeMultiHost,
+      initialThreadRef: widget.initialThreadRef,
+      initialThreadId: widget.initialThreadId,
       online: online,
       loadingCache: _loadingCache,
       offlineDraftAvailable: localDrafts,
@@ -504,7 +669,7 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
       error: connected ? data?.error : null,
       onRetry: connected
           ? (connection?.supportsSidebar == true && provider != null
-                ? () => unawaited(ref.read(provider.notifier).refresh())
+                ? refreshWorkspace
                 : null)
           : widget.reconnect,
       onComputers: widget.onComputers,
@@ -532,9 +697,7 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
                   projectId: null,
                 );
               });
-              if (provider != null) {
-                unawaited(ref.read(provider.notifier).refresh());
-              }
+              refreshWorkspace?.call();
             },
           ),
         );
@@ -594,71 +757,60 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
               ScaffoldMessenger.maybeOf(
                 viewContext,
               )?.showSnackBar(SnackBar(content: Text('已添加项目「${added.name}」')));
-              if (provider != null) {
-                unawaited(ref.read(provider.notifier).refresh());
-              }
+              refreshWorkspace?.call();
             }
           : null,
       onRenameProject: canManageProjects
-          ? (viewContext, project) async {
-              final active = _connectionNotifier.value ?? connection;
-              if (active == null) return;
-              final nextName = await showRenameProjectDialog(
-                viewContext,
-                currentName: project.name,
-              );
-              if (nextName == null ||
-                  nextName == project.name ||
-                  !viewContext.mounted) {
-                return;
-              }
-              try {
-                await active.projects.rename(
-                  projectId: project.id,
-                  name: nextName,
-                );
-                if (!viewContext.mounted) return;
-                ScaffoldMessenger.maybeOf(
-                  viewContext,
-                )?.showSnackBar(const SnackBar(content: Text('项目已重命名')));
-                if (provider != null) {
-                  unawaited(ref.read(provider.notifier).refresh());
-                }
-              } catch (error) {
-                if (!viewContext.mounted) return;
-                ScaffoldMessenger.maybeOf(viewContext)?.showSnackBar(
-                  SnackBar(content: Text(manageErrorMessage(error))),
-                );
-              }
-            }
+          ? (viewContext, project) => _renameProjectOnHost(
+              viewContext,
+              hostId: localHostId,
+              project: project,
+              activeConnection: connection ?? _connectionNotifier.value,
+              host: activeMultiHost?.hostOf(localHostId),
+              refreshWorkspace: refreshWorkspace,
+            )
+          : null,
+      onRenameProjectOnHost: canManageProjects
+          ? (viewContext, hostId, project) => _renameProjectOnHost(
+              viewContext,
+              hostId: hostId,
+              project: project,
+              activeConnection: connection ?? _connectionNotifier.value,
+              host: activeMultiHost?.hostOf(hostId),
+              refreshWorkspace: refreshWorkspace,
+            )
           : null,
       onRemoveProject: canManageProjects
-          ? (viewContext, project) async {
-              final active = _connectionNotifier.value ?? connection;
-              if (active == null) return;
-              final confirmed = await confirmRemoveProjectDialog(
-                viewContext,
-                projectName: project.name,
-              );
-              if (!confirmed || !viewContext.mounted) return;
-              try {
-                await active.projects.remove(projectId: project.id);
-                if (!viewContext.mounted) return;
-                ScaffoldMessenger.maybeOf(viewContext)?.showSnackBar(
-                  SnackBar(content: Text('已移除项目「${project.name}」')),
-                );
-                if (provider != null) {
-                  unawaited(ref.read(provider.notifier).refresh());
-                }
-              } catch (error) {
-                if (!viewContext.mounted) return;
-                ScaffoldMessenger.maybeOf(viewContext)?.showSnackBar(
-                  SnackBar(content: Text(manageErrorMessage(error))),
-                );
-              }
-            }
+          ? (viewContext, project) => _removeProjectOnHost(
+              viewContext,
+              hostId: localHostId,
+              project: project,
+              activeConnection: connection ?? _connectionNotifier.value,
+              host: activeMultiHost?.hostOf(localHostId),
+              refreshWorkspace: refreshWorkspace,
+            )
+          : null,
+      onRemoveProjectOnHost: canManageProjects
+          ? (viewContext, hostId, project) => _removeProjectOnHost(
+              viewContext,
+              hostId: hostId,
+              project: project,
+              activeConnection: connection ?? _connectionNotifier.value,
+              host: activeMultiHost?.hostOf(hostId),
+              refreshWorkspace: refreshWorkspace,
+            )
           : null,
       onManageWorktrees: manageWorktrees,
+      onManageWorktreesOnHost: canManageWorktrees
+          ? (viewContext, hostId, project) => _manageWorktreesOnHost(
+              viewContext,
+              hostId: hostId,
+              project: project,
+              activeConnection: connection ?? _connectionNotifier.value,
+              host: activeMultiHost?.hostOf(hostId),
+              fallbackComputerName: computerName,
+            )
+          : null,
       onOpenTerminal: canOpenTerminal
           ? (context, thread) {
               if (connection == null) return;
@@ -678,6 +830,12 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
               final active = connection;
               if (active == null) return;
               _connectionNotifier.value = active;
+              final previewKey =
+                  (_selectedThreadRef != null &&
+                              _selectedThreadRef!.id == thread.id
+                          ? _selectedThreadRef!
+                          : HostScopedId.local(thread.id))
+                      .storageKey;
               final threadBusy =
                   thread.status == MobileThreadStatus.running ||
                   thread.status == MobileThreadStatus.queued ||
@@ -700,9 +858,9 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
                           threadId: thread.id,
                           computerKey: computer?.computerKey,
                           timelineUrls:
-                              _timelinePreviewUrls[thread.id] ?? const [],
+                              _timelinePreviewUrls[previewKey] ?? const [],
                           timelineUrlsProvider: () =>
-                              _timelinePreviewUrls[thread.id] ?? const [],
+                              _timelinePreviewUrls[previewKey] ?? const [],
                           openExternalUrl: widget.openExternalUrl,
                           webViewBuilder: widget.previewWebViewBuilder,
                         )
@@ -714,11 +872,20 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
       openReminder: widget.openReminder,
       openShareTarget: widget.openShareTarget,
       onVisibleThread: widget.onVisibleThread,
+      onVisibleThreadScoped: widget.onVisibleThreadScoped,
+      onSelectedThreadChanged: (ref) {
+        if (_selectedThreadRef != ref) {
+          _selectedThreadRef = ref;
+          _reportActiveHostIfChanged(
+            connected ? connection : null,
+            activeMultiHost,
+          );
+        }
+      },
       onActiveTargetChanged: widget.onActiveTargetChanged,
       presented: widget.presented,
-      sidebarCommands: online && connection?.supportsSidebarCommands == true
-          ? connection!.sidebarCommands
-          : null,
+      sidebarCommands: resolveCommandsForHost(localHostId),
+      commandsForHost: online ? resolveCommandsForHost : null,
       draft: draftLink != null || localDrafts
           ? (projectId, fallbackProjectId, onAccepted, onProjectNameChanged) =>
                 NewThreadDraft(
@@ -759,37 +926,47 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
                       : null,
                 )
           : null,
-      timeline: (thread, online, onSynced, presentation) => TimelinePane(
-        key: ValueKey(thread.id),
-        connection: online ? connection : null,
-        threadId: thread.id,
-        projectId: thread.projectId,
-        projects: _lastSidebar?.projects ?? const [],
-        threads: _lastSidebar?.threads ?? const [],
-        online: online,
-        cache: widget.cache,
-        computerKey: computer?.computerKey,
-        onSynced: onSynced,
-        onRunChangesChanged: presentation.onRunChangesChanged,
-        onPreviewUrlsChanged: (urls) {
-          _timelinePreviewUrls[thread.id] = urls;
-        },
-        openExternalUrl: widget.openExternalUrl,
-        previewWebViewBuilder: widget.previewWebViewBuilder,
-        liveShare:
-            widget.liveShare != null &&
-                !widget.liveShare!.forNewThread &&
-                widget.liveShare!.threadId == thread.id
-            ? widget.liveShare
-            : null,
-        reading: (
-          visible: presentation.visible,
-          visit: presentation.visit,
-          target: thread.readTarget,
-          manualUnread: thread.manualUnread,
-          unread: thread.unread,
-        ),
-      ),
+      scopedTimeline:
+          (threadRef, host, thread, hostOnline, onSynced, presentation) {
+            final hostConn = hostOnline
+                ? _connectionForHost(connection, threadRef.hostId, host)
+                : null;
+            final hostSnapshot =
+                activeMultiHost?.entryOf(threadRef.hostId)?.snapshot ??
+                (threadRef.isLocal ? _lastSidebar : null);
+            return TimelinePane(
+              key: ValueKey(threadRef.storageKey),
+              connection: hostConn,
+              threadId: thread.id,
+              projectId: thread.projectId,
+              projects: hostSnapshot?.projects ?? const [],
+              threads: hostSnapshot?.threads ?? const [],
+              online: hostOnline && hostConn != null,
+              cache: threadRef.isLocal ? widget.cache : null,
+              computerKey: threadRef.isLocal ? computer?.computerKey : null,
+              onSynced: onSynced,
+              onRunChangesChanged: presentation.onRunChangesChanged,
+              onPreviewUrlsChanged: (urls) {
+                _timelinePreviewUrls[threadRef.storageKey] = urls;
+              },
+              openExternalUrl: widget.openExternalUrl,
+              previewWebViewBuilder: widget.previewWebViewBuilder,
+              liveShare:
+                  threadRef.isLocal &&
+                      widget.liveShare != null &&
+                      !widget.liveShare!.forNewThread &&
+                      widget.liveShare!.threadId == thread.id
+                  ? widget.liveShare
+                  : null,
+              reading: (
+                visible: presentation.visible,
+                visit: presentation.visit,
+                target: thread.readTarget,
+                manualUnread: thread.manualUnread,
+                unread: thread.unread,
+              ),
+            );
+          },
     );
   }
 }
@@ -807,19 +984,26 @@ class WorkspaceView extends StatefulWidget {
     this.error,
     this.onRetry,
     this.timeline,
+    this.scopedTimeline,
     this.draft,
     this.loadingCache = false,
     this.offlineDraftAvailable = false,
     this.openReminder,
     this.openShareTarget,
     this.openThreadRequest,
+    this.initialThreadRef,
+    this.initialThreadId,
     this.onVisibleThread,
+    this.onVisibleThreadScoped,
+    this.onSelectedThreadChanged,
     this.onActiveTargetChanged,
     this.presented = true,
     this.initialMenuOpen = false,
     this.initialDraftOpen = false,
     this.otherComputersUrgentCount = 0,
     this.sidebarCommands,
+    this.commandsForHost,
+    this.multiHost,
     this.onOpenTerminal,
     this.onOpenWorkbench,
     this.onOpenSchedules,
@@ -828,20 +1012,28 @@ class WorkspaceView extends StatefulWidget {
     this.onOpenProjects,
     this.onAddProject,
     this.onRenameProject,
+    this.onRenameProjectOnHost,
     this.onRemoveProject,
+    this.onRemoveProjectOnHost,
     this.onManageWorktrees,
+    this.onManageWorktreesOnHost,
   });
 
   static const drawerPanelKey = ValueKey('workspace-drawer-panel');
 
   final SidebarSnapshot? snapshot;
+  final MultiHostWorkspaceData? multiHost;
   final bool online;
   final bool loadingCache;
   final bool offlineDraftAvailable;
   final MobileReminder? openReminder;
   final ShareNavigationRequest? openShareTarget;
   final OpenThreadRequest? openThreadRequest;
+  final HostScopedId? initialThreadRef;
+  final String? initialThreadId;
   final ValueChanged<String?>? onVisibleThread;
+  final ValueChanged<HostScopedId?>? onVisibleThreadScoped;
+  final ValueChanged<HostScopedId?>? onSelectedThreadChanged;
   final ValueChanged<({String? threadId, bool draftOpen})>?
   onActiveTargetChanged;
   final bool presented;
@@ -849,6 +1041,7 @@ class WorkspaceView extends StatefulWidget {
   final bool initialDraftOpen;
   final int otherComputersUrgentCount;
   final MobileSidebarCommands? sidebarCommands;
+  final MobileSidebarCommands? Function(String hostId)? commandsForHost;
   final void Function(BuildContext context, MobileThreadSummary thread)?
   onOpenTerminal;
   final void Function(BuildContext context, MobileThreadSummary thread)?
@@ -865,11 +1058,29 @@ class WorkspaceView extends StatefulWidget {
   onRenameProject;
   final Future<void> Function(
     BuildContext context,
+    String hostId,
+    MobileProjectSummary project,
+  )?
+  onRenameProjectOnHost;
+  final Future<void> Function(
+    BuildContext context,
     MobileProjectSummary project,
   )?
   onRemoveProject;
+  final Future<void> Function(
+    BuildContext context,
+    String hostId,
+    MobileProjectSummary project,
+  )?
+  onRemoveProjectOnHost;
   final Future<void> Function(BuildContext, MobileProjectSummary)?
   onManageWorktrees;
+  final Future<void> Function(
+    BuildContext context,
+    String hostId,
+    MobileProjectSummary project,
+  )?
+  onManageWorktreesOnHost;
   final String computerName;
   final String? connectionLabel;
   final String? error;
@@ -886,6 +1097,20 @@ class WorkspaceView extends StatefulWidget {
     presentation,
   )?
   timeline;
+  final Widget Function(
+    HostScopedId threadRef,
+    MobileHostDescriptor? host,
+    MobileThreadSummary thread,
+    bool online,
+    ValueChanged<bool> onSynced,
+    ({
+      bool visible,
+      int visit,
+      ValueChanged<RunChangesShortcut?> onRunChangesChanged,
+    })
+    presentation,
+  )?
+  scopedTimeline;
   final Widget Function(
     String? projectId,
     String? fallbackProjectId,
@@ -908,7 +1133,8 @@ class _WorkspaceViewState extends State<WorkspaceView>
   final _menuFocus = FocusNode();
   final _menuButton = FocusNode();
   late final AnimationController _drawerController;
-  String? _threadId;
+  HostScopedId? _selectedThreadRef;
+  HostScopedId? _acceptedThreadRef;
   MobileThreadSummary? _acceptedThread;
   String? _draftProject;
   bool _draftOpen = false;
@@ -917,25 +1143,83 @@ class _WorkspaceViewState extends State<WorkspaceView>
   double _dragStartValue = 0;
   double _drawerWidth = 0;
   bool _updatingThread = false;
-  String? _reminderThread;
+  HostScopedId? _reminderThreadRef;
 
   bool get _open => _menuTargetOpen || _drawerController.value >= 0.5;
   bool _reminderUnavailable = false;
-  String? _visibleThread;
+  HostScopedId? _visibleThreadRef;
+  HostScopedId? _reportedSelectedRef;
   ({String? threadId, bool draftOpen})? _reportedActiveTarget;
-  String? _syncedThread;
+  HostScopedId? _syncedThreadRef;
   RunChangesShortcut? _runChanges;
   int _visit = 0;
 
-  MobileThreadSummary? get _thread =>
-      widget.snapshot?.threads
+  bool get _isMultiHost => widget.multiHost?.isMultiHost == true;
+
+  ({HostScopedId ref, MobileHostDescriptor? host, MobileThreadSummary thread})?
+  get _resolvedThread {
+    final ref = _selectedThreadRef;
+    if (ref == null) return null;
+    if (widget.multiHost case final multiHost?) {
+      final found = multiHost.findThread(
+        ref,
+        excludeArchived: _reminderThreadRef != null,
+      );
+      if (found != null) {
+        return (ref: ref, host: found.host, thread: found.thread);
+      }
+      if (_acceptedThread != null && _acceptedThreadRef == ref) {
+        return (
+          ref: ref,
+          host: multiHost.hostOf(ref.hostId),
+          thread: _acceptedThread!,
+        );
+      }
+      return null;
+    }
+    if (ref.isLocal) {
+      final found = widget.snapshot?.threads
           .where(
             (item) =>
-                item.id == _threadId &&
-                (_reminderThread == null || !item.archived),
+                item.id == ref.id &&
+                (_reminderThreadRef == null || !item.archived),
           )
-          .firstOrNull ??
-      (_acceptedThread?.id == _threadId ? _acceptedThread : null);
+          .firstOrNull;
+      if (found != null) {
+        return (ref: ref, host: null, thread: found);
+      }
+    }
+    if (_acceptedThread != null && _acceptedThreadRef == ref) {
+      return (ref: ref, host: null, thread: _acceptedThread!);
+    }
+    return null;
+  }
+
+  MobileThreadSummary? get _thread => _resolvedThread?.thread;
+
+  MobileHostDescriptor? get _selectedHost =>
+      _resolvedThread?.host ??
+      (_selectedThreadRef != null
+          ? widget.multiHost?.hostOf(_selectedThreadRef!.hostId)
+          : null);
+
+  bool _isHostLoading(String hostId) {
+    final multiHost = widget.multiHost;
+    if (multiHost == null) return widget.snapshot == null;
+    final entry = multiHost.entryOf(hostId);
+    if (entry == null) return false;
+    if (entry.loading) return true;
+    return entry.host.isInteractive &&
+        entry.snapshot == null &&
+        entry.error == null;
+  }
+
+  MobileSidebarCommands? _commandsForHost(String hostId) {
+    if (widget.commandsForHost case final resolve?) {
+      return resolve(hostId);
+    }
+    return hostId == localHostId ? widget.sidebarCommands : null;
+  }
 
   @override
   void initState() {
@@ -954,6 +1238,11 @@ class _WorkspaceViewState extends State<WorkspaceView>
             setState(() {});
           }
         });
+    if (widget.initialThreadRef case final ref?) {
+      _selectThreadRef(ref);
+    } else if (widget.initialThreadId case final id?) {
+      _selectThreadRef(HostScopedId.local(id));
+    }
     _openNotification(widget.openReminder);
     _applyShareTarget(widget.openShareTarget);
     _applyOpenThreadRequest(widget.openThreadRequest);
@@ -965,8 +1254,12 @@ class _WorkspaceViewState extends State<WorkspaceView>
     super.didUpdateWidget(oldWidget);
     if (widget.presented && !oldWidget.presented) _visit++;
     if (!widget.online) {
-      _syncedThread = null;
+      _syncedThreadRef = null;
       _runChanges = null;
+    }
+    if (widget.initialThreadRef != oldWidget.initialThreadRef &&
+        widget.initialThreadRef != null) {
+      _selectThreadRef(widget.initialThreadRef);
     }
     if (!identical(oldWidget.openReminder, widget.openReminder)) {
       _openNotification(widget.openReminder);
@@ -980,18 +1273,31 @@ class _WorkspaceViewState extends State<WorkspaceView>
       _applyOpenThreadRequest(widget.openThreadRequest);
       _selectRecentIfNeeded();
     }
-    if (oldWidget.snapshot != widget.snapshot) {
-      if (widget.snapshot?.threads.any(
-            (thread) => thread.id == _acceptedThread?.id,
-          ) ==
-          true) {
-        _acceptedThread = null;
+    if (oldWidget.snapshot != widget.snapshot ||
+        oldWidget.multiHost != widget.multiHost ||
+        oldWidget.online != widget.online) {
+      if (_acceptedThreadRef case final acceptedRef?) {
+        final existsInMulti = widget.multiHost?.findThread(acceptedRef) != null;
+        final existsInLocal =
+            acceptedRef.isLocal &&
+            widget.snapshot?.threads.any(
+                  (thread) => thread.id == acceptedRef.id,
+                ) ==
+                true;
+        if (existsInMulti || existsInLocal) {
+          _acceptedThread = null;
+          _acceptedThreadRef = null;
+        }
       }
       _selectRecentIfNeeded();
     }
-    if (_reminderThread != null && widget.online) {
-      _reminderUnavailable = _thread == null;
-      if (!_reminderUnavailable) _reminderThread = null;
+    if (_reminderThreadRef != null && widget.online) {
+      if (_thread != null) {
+        _reminderUnavailable = false;
+        _reminderThreadRef = null;
+      } else if (!_isHostLoading(_reminderThreadRef!.hostId)) {
+        _reminderUnavailable = true;
+      }
     }
   }
 
@@ -1002,21 +1308,23 @@ class _WorkspaceViewState extends State<WorkspaceView>
 
   void _applyOpenThreadRequest(OpenThreadRequest? request) {
     if (request == null) return;
-    _reminderThread = null;
+    _reminderThreadRef = null;
     _reminderUnavailable = false;
     _snapMenuClosed();
     _draftOpen = false;
     _visit++;
-    _selectThread(request.threadId);
+    final ref = HostScopedId.parseWireThreadId(request.threadId);
+    _selectThreadRef(ref);
     final inSnapshot =
-        widget.snapshot?.threads.any(
-          (thread) => thread.id == request.threadId,
-        ) ==
-        true;
+        widget.multiHost?.findThread(ref) != null ||
+        (ref.isLocal &&
+            widget.snapshot?.threads.any((thread) => thread.id == ref.id) ==
+                true);
+    _acceptedThreadRef = inSnapshot ? null : ref;
     _acceptedThread = inSnapshot
         ? null
         : MobileThreadSummary(
-            id: request.threadId,
+            id: ref.id,
             projectId: request.projectId ?? '',
             title: request.title ?? '正在打开会话…',
             updatedAt: DateTime.now().toUtc().toIso8601String(),
@@ -1029,52 +1337,84 @@ class _WorkspaceViewState extends State<WorkspaceView>
 
   void _applyShareTarget(ShareNavigationRequest? request) {
     if (request == null) return;
-    _reminderThread = null;
+    _reminderThreadRef = null;
     _reminderUnavailable = false;
     _snapMenuClosed();
     if (request.openDraft) {
       _draftOpen = true;
       _draftProject = null;
-      _syncedThread = null;
+      _syncedThreadRef = null;
       _runChanges = null;
     } else if (request.threadId case final id?) {
       _draftOpen = false;
       _acceptedThread = null;
+      _acceptedThreadRef = null;
       _visit++;
-      _selectThread(id);
+      _selectThreadRef(HostScopedId.parseWireThreadId(id));
     }
   }
 
   void _openNotification(MobileReminder? reminder) {
-    _reminderThread = reminder?.threadId;
+    final targetRef = reminder == null ? null : reminderTargetThread(reminder);
+    _reminderThreadRef = targetRef;
     _reminderUnavailable = false;
-    if (reminder == null) return;
+    if (targetRef == null) return;
     _visit++;
-    _selectThread(reminder.threadId);
+    _selectThreadRef(targetRef);
     _acceptedThread = null;
+    _acceptedThreadRef = null;
     _draftOpen = false;
     _snapMenuClosed();
     if (widget.online) {
-      _reminderUnavailable = _thread == null;
-      if (!_reminderUnavailable) _reminderThread = null;
+      if (_thread != null) {
+        _reminderUnavailable = false;
+        _reminderThreadRef = null;
+      } else if (!_isHostLoading(targetRef.hostId)) {
+        _reminderUnavailable = true;
+      }
     }
   }
 
-  void _reportVisible(String? id) {
-    if (_visibleThread == id || widget.onVisibleThread == null) return;
-    _visibleThread = id;
+  void _reportVisible(HostScopedId? ref) {
+    if (_visibleThreadRef == ref) return;
+    _visibleThreadRef = ref;
+    if (widget.onVisibleThread == null &&
+        widget.onVisibleThreadScoped == null) {
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _visibleThread == id) widget.onVisibleThread?.call(id);
+      if (mounted && _visibleThreadRef == ref) {
+        widget.onVisibleThread?.call(ref?.wireThreadId);
+        widget.onVisibleThreadScoped?.call(ref);
+      }
     });
   }
 
   void _updateVisibleThread() {
-    final id = _thread?.id;
+    final resolved = _resolvedThread;
+    final ref = resolved?.ref;
+    final hostOnline =
+        widget.online &&
+        (resolved?.host == null || resolved!.host!.isInteractive);
     _reportVisible(
-      widget.online && !_open && !_draftOpen && _syncedThread == id ? id : null,
+      hostOnline && !_open && !_draftOpen && _syncedThreadRef == ref
+          ? ref
+          : null,
     );
+    if (_reportedSelectedRef != _selectedThreadRef &&
+        widget.onSelectedThreadChanged != null) {
+      final selected = _selectedThreadRef;
+      _reportedSelectedRef = selected;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _reportedSelectedRef == selected) {
+          widget.onSelectedThreadChanged?.call(selected);
+        }
+      });
+    }
     final activeTarget = (
-      threadId: _draftOpen ? null : (id ?? _threadId),
+      threadId: _draftOpen
+          ? null
+          : (ref?.wireThreadId ?? _selectedThreadRef?.wireThreadId),
       draftOpen: _draftOpen,
     );
     if (_reportedActiveTarget != activeTarget &&
@@ -1088,36 +1428,45 @@ class _WorkspaceViewState extends State<WorkspaceView>
     }
   }
 
-  void _selectThread(String? id) {
-    if (_threadId != id) {
-      _syncedThread = null;
+  void _selectThreadRef(HostScopedId? ref) {
+    if (_selectedThreadRef != ref) {
+      _syncedThreadRef = null;
       _runChanges = null;
     }
-    _threadId = id;
+    _selectedThreadRef = ref;
   }
 
   void _openDraft(String? projectId) {
     setState(() {
-      _reminderThread = null;
+      _reminderThreadRef = null;
       _reminderUnavailable = false;
       _draftOpen = true;
       _draftProject = projectId;
-      _syncedThread = null;
+      _syncedThreadRef = null;
       _runChanges = null;
     });
     if (_open) _menu(false);
   }
 
+  void _openDraftOnHost(String hostId, String? projectId) {
+    // Task 12 将完整透传远端目标主机给 NewThreadDraft，此处先安全打开草稿并保留 projectId。
+    _openDraft(hostId == localHostId ? projectId : null);
+  }
+
   void _acceptDraft(MobileDraftReceipt receipt) {
+    final ref = HostScopedId.local(receipt.threadId);
     setState(() {
       _draftOpen = false;
-      _selectThread(receipt.threadId);
+      _selectThreadRef(ref);
       // A receipt can arrive before the sidebar publishes the new thread.
-      _acceptedThread =
+      final exists =
+          widget.multiHost?.findThread(ref) != null ||
           widget.snapshot?.threads.any(
                 (thread) => thread.id == receipt.threadId,
               ) ==
-              true
+              true;
+      _acceptedThreadRef = exists ? null : ref;
+      _acceptedThread = exists
           ? null
           : MobileThreadSummary(
               id: receipt.threadId,
@@ -1133,14 +1482,21 @@ class _WorkspaceViewState extends State<WorkspaceView>
   }
 
   void _selectRecentIfNeeded() {
-    if (_thread == null && _reminderThread == null) {
-      _selectThread(
-        widget.snapshot?.threads
-            .where((item) => !item.archived)
-            .firstOrNull
-            ?.id,
-      );
+    if (_thread != null || _reminderThreadRef != null) return;
+    if (_selectedThreadRef case final selected?) {
+      if (!widget.online || _isHostLoading(selected.hostId)) {
+        return;
+      }
     }
+    if (widget.multiHost case final multiHost?) {
+      _selectThreadRef(multiHost.firstActiveThreadRef());
+      return;
+    }
+    final localId = widget.snapshot?.threads
+        .where((item) => !item.archived)
+        .firstOrNull
+        ?.id;
+    _selectThreadRef(localId == null ? null : HostScopedId.local(localId));
   }
 
   void _menu(bool open) {
@@ -1194,10 +1550,17 @@ class _WorkspaceViewState extends State<WorkspaceView>
   }
 
   Future<void> _runThreadAction(
+    String hostId,
     Future<void> Function(MobileSidebarCommands) change,
   ) async {
-    final commands = widget.sidebarCommands;
-    if (!widget.online || commands == null || _updatingThread) return;
+    final commands = _commandsForHost(hostId);
+    final host = widget.multiHost?.hostOf(hostId);
+    if (!widget.online ||
+        (host != null && !host.isInteractive) ||
+        commands == null ||
+        _updatingThread) {
+      return;
+    }
     setState(() => _updatingThread = true);
     try {
       await change(commands);
@@ -1213,6 +1576,8 @@ class _WorkspaceViewState extends State<WorkspaceView>
   }
 
   Future<void> _showThreadSheet(
+    HostScopedId ref,
+    MobileHostDescriptor? host,
     MobileThreadSummary thread, {
     required String? projectName,
   }) async {
@@ -1220,8 +1585,12 @@ class _WorkspaceViewState extends State<WorkspaceView>
     final colors = theme.brightness == Brightness.dark
         ? pigcodeDark
         : pigcodeLight;
+    final hostInteractive = host == null || host.isInteractive;
     final canEdit =
-        widget.online && widget.sidebarCommands != null && !_updatingThread;
+        widget.online &&
+        hostInteractive &&
+        _commandsForHost(ref.hostId) != null &&
+        !_updatingThread;
     final actions = canEdit
         ? [
             if (!thread.archived)
@@ -1246,10 +1615,13 @@ class _WorkspaceViewState extends State<WorkspaceView>
           ]
         : const <(WorkspaceGlyph, String, _HeaderThreadAction)>[];
     final metaParts = <String>[
+      if (_isMultiHost && host != null) host.name,
       if (projectName != null && projectName.isNotEmpty) projectName,
       if (thread.agentName case final agent? when agent.isNotEmpty) agent,
       if (!widget.online)
         widget.connectionLabel ?? '电脑连接已断开'
+      else if (host != null && !host.isInteractive)
+        hostStatusLabel(host)
       else if (thread.status == MobileThreadStatus.waitingApproval)
         waitingThreadLabel(thread)
       else if (thread.status == MobileThreadStatus.running)
@@ -1289,6 +1661,7 @@ class _WorkspaceViewState extends State<WorkspaceView>
     );
     if (action == null || !mounted) return;
     await _runThreadAction(
+      ref.hostId,
       (commands) => switch (action) {
         _HeaderThreadAction.pin => commands.setPinned(
           thread.id,
@@ -1348,24 +1721,37 @@ class _WorkspaceViewState extends State<WorkspaceView>
 
   Widget _header(
     BuildContext context,
+    HostScopedId? threadRef,
+    MobileHostDescriptor? host,
     MobileThreadSummary? thread, {
     required String? projectName,
     required bool canOpenDraft,
   }) {
     final theme = Theme.of(context);
-    final colors = theme.brightness == Brightness.dark
-        ? pigcodeDark
-        : pigcodeLight;
+    final brightness = theme.brightness;
+    final colors = brightness == Brightness.dark ? pigcodeDark : pigcodeLight;
     final hit = theme.platform == TargetPlatform.android ? 48.0 : 44.0;
     final visualInset = (hit - 44) / 2;
     final attention =
         widget.online &&
-        (widget.snapshot?.threads.any(
-              (item) => !item.archived && needsAttention(item),
-            ) ??
-            false);
-    final status = widget.online && !_draftOpen ? thread?.status : null;
-    final changes = widget.online && !_draftOpen && thread != null
+        (_isMultiHost
+            ? widget.multiHost!.allThreads.any(
+                (entry) =>
+                    entry.host.isInteractive &&
+                    (widget.multiHost!.entryOf(entry.host.id)?.live ?? false) &&
+                    !entry.thread.archived &&
+                    needsAttention(entry.thread),
+              )
+            : (widget.snapshot?.threads.any(
+                    (item) => !item.archived && needsAttention(item),
+                  ) ??
+                  false));
+    final hostInteractive = host == null || host.isInteractive;
+    final status = widget.online && hostInteractive && !_draftOpen
+        ? thread?.status
+        : null;
+    final changes =
+        widget.online && hostInteractive && !_draftOpen && thread != null
         ? _runChanges
         : null;
     final fileCount = changes?.fileCount ?? 0;
@@ -1387,6 +1773,17 @@ class _WorkspaceViewState extends State<WorkspaceView>
               onTap: widget.onRetry,
               child: badge,
             );
+    } else if (_isMultiHost &&
+        !_draftOpen &&
+        host != null &&
+        !host.isInteractive) {
+      statusBadge = _headerStatusBadge(
+        context,
+        label: hostStatusLabel(host),
+        background: colors.field,
+        foreground: colors.muted,
+        dotColor: colors.faint,
+      );
     } else if (status == MobileThreadStatus.waitingApproval && thread != null) {
       statusBadge = _headerStatusBadge(
         context,
@@ -1414,10 +1811,17 @@ class _WorkspaceViewState extends State<WorkspaceView>
     }
 
     final titleText = _draftOpen ? '新会话' : thread?.title ?? '会话';
-    final canOpenThreadSheet = !_draftOpen && thread != null;
+    final canOpenThreadSheet =
+        !_draftOpen && thread != null && threadRef != null;
     final titleRow = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (_isMultiHost && !_draftOpen && host != null) ...[
+          MobileStatusDot(
+            color: hostBadgeDisplayColor(host.badgeColor, brightness),
+          ),
+          const SizedBox(width: 6),
+        ],
         if (status == MobileThreadStatus.running) ...[
           Semantics(
             label: '生成中',
@@ -1453,13 +1857,18 @@ class _WorkspaceViewState extends State<WorkspaceView>
     );
 
     final showChanges = changes != null;
+    final isLocalThread = threadRef == null || threadRef.isLocal;
     final showTerminal =
         widget.online &&
+        hostInteractive &&
+        isLocalThread &&
         !_draftOpen &&
         thread != null &&
         widget.onOpenTerminal != null;
     final showWorkbench =
         widget.online &&
+        hostInteractive &&
+        isLocalThread &&
         !_draftOpen &&
         thread != null &&
         widget.onOpenWorkbench != null;
@@ -1537,6 +1946,8 @@ class _WorkspaceViewState extends State<WorkspaceView>
                             child: InkWell(
                               borderRadius: BorderRadius.circular(999),
                               onTap: () => _showThreadSheet(
+                                threadRef,
+                                host,
                                 thread,
                                 projectName: projectName,
                               ),
@@ -1694,15 +2105,24 @@ class _WorkspaceViewState extends State<WorkspaceView>
     final colors = theme.brightness == Brightness.dark
         ? pigcodeDark
         : pigcodeLight;
-    final thread = _thread;
+    final resolved = _resolvedThread;
+    final thread = resolved?.thread;
+    final threadRef = resolved?.ref;
+    final selectedHost = _selectedHost;
     _updateVisibleThread();
-    final project = widget.snapshot?.projects
-        .where((item) => item.id == thread?.projectId)
+    final hostProjects = threadRef != null
+        ? (widget.multiHost?.entryOf(threadRef.hostId)?.snapshot?.projects ??
+              (threadRef.isLocal ? widget.snapshot?.projects : null))
+        : widget.snapshot?.projects;
+    final project = hostProjects
+        ?.where((item) => item.id == thread?.projectId)
         .firstOrNull;
+    final hasAnyProjects =
+        widget.snapshot?.projects.isNotEmpty == true ||
+        widget.multiHost?.allProjectBindings.isNotEmpty == true;
     final canOpenDraft =
         widget.draft != null &&
-        (widget.snapshot?.projects.isNotEmpty == true ||
-            widget.offlineDraftAvailable);
+        (hasAnyProjects || widget.offlineDraftAvailable);
 
     final mainContent = Builder(
       builder: (context) {
@@ -1714,12 +2134,12 @@ class _WorkspaceViewState extends State<WorkspaceView>
                 key: ValueKey(('new-thread', _draftProject)),
                 child: widget.draft!(
                   _draftProject,
-                  thread?.projectId,
+                  threadRef?.isLocal == true ? thread?.projectId : null,
                   _acceptDraft,
                   (_) {},
                 ),
               )
-            : _summary(thread);
+            : _summary(resolved);
         return MobileChromeInsets(
           topInset: topInset,
           child: Stack(
@@ -1743,6 +2163,8 @@ class _WorkspaceViewState extends State<WorkspaceView>
                   bottom: false,
                   child: _header(
                     context,
+                    threadRef,
+                    selectedHost,
                     thread,
                     projectName: project?.name,
                     canOpenDraft: canOpenDraft,
@@ -1845,24 +2267,44 @@ class _WorkspaceViewState extends State<WorkspaceView>
                                       child: SidebarMenu(
                                         active: t >= 0.99,
                                         snapshot: widget.snapshot,
+                                        multiHost: widget.multiHost,
                                         selectedId: _draftOpen
                                             ? null
-                                            : thread?.id,
+                                            : (threadRef?.isLocal == true
+                                                  ? thread?.id
+                                                  : null),
+                                        selectedThreadRef: _draftOpen
+                                            ? null
+                                            : threadRef,
                                         computerName: widget.computerName,
                                         online: widget.online,
                                         connectionLabel: widget.connectionLabel,
                                         commands: widget.sidebarCommands,
+                                        commandsForHost: widget.commandsForHost,
                                         focusNode: _menuFocus,
                                         onSelect: (id) {
-                                          _reminderThread = null;
+                                          _reminderThreadRef = null;
                                           _reminderUnavailable = false;
                                           _draftOpen = false;
                                           _visit++;
-                                          _selectThread(id);
+                                          _selectThreadRef(
+                                            HostScopedId.local(id),
+                                          );
+                                          _menu(false);
+                                        },
+                                        onSelectScoped: (ref) {
+                                          _reminderThreadRef = null;
+                                          _reminderUnavailable = false;
+                                          _draftOpen = false;
+                                          _visit++;
+                                          _selectThreadRef(ref);
                                           _menu(false);
                                         },
                                         onNewThread: canOpenDraft
                                             ? _openDraft
+                                            : null,
+                                        onNewThreadOnHost: canOpenDraft
+                                            ? _openDraftOnHost
                                             : null,
                                         onOpenSchedules: widget.onOpenSchedules,
                                         onOpenPlugins: widget.onOpenPlugins,
@@ -1883,6 +2325,16 @@ class _WorkspaceViewState extends State<WorkspaceView>
                                                 ),
                                               )
                                             : null,
+                                        onRenameProjectOnHost:
+                                            widget.onRenameProjectOnHost != null
+                                            ? (hostId, project) => unawaited(
+                                                widget.onRenameProjectOnHost!(
+                                                  context,
+                                                  hostId,
+                                                  project,
+                                                ),
+                                              )
+                                            : null,
                                         onRemoveProject:
                                             widget.onRemoveProject != null
                                             ? (project) => unawaited(
@@ -1892,11 +2344,32 @@ class _WorkspaceViewState extends State<WorkspaceView>
                                                 ),
                                               )
                                             : null,
+                                        onRemoveProjectOnHost:
+                                            widget.onRemoveProjectOnHost != null
+                                            ? (hostId, project) => unawaited(
+                                                widget.onRemoveProjectOnHost!(
+                                                  context,
+                                                  hostId,
+                                                  project,
+                                                ),
+                                              )
+                                            : null,
                                         onManageWorktrees:
                                             widget.onManageWorktrees != null
                                             ? (project) => unawaited(
                                                 widget.onManageWorktrees!(
                                                   context,
+                                                  project,
+                                                ),
+                                              )
+                                            : null,
+                                        onManageWorktreesOnHost:
+                                            widget.onManageWorktreesOnHost !=
+                                                null
+                                            ? (hostId, project) => unawaited(
+                                                widget.onManageWorktreesOnHost!(
+                                                  context,
+                                                  hostId,
                                                   project,
                                                 ),
                                               )
@@ -1975,7 +2448,15 @@ class _WorkspaceViewState extends State<WorkspaceView>
     );
   }
 
-  Widget _summary(MobileThreadSummary? thread) {
+  Widget _summary(
+    ({
+      HostScopedId ref,
+      MobileHostDescriptor? host,
+      MobileThreadSummary thread,
+    })?
+    resolved,
+  ) {
+    final thread = resolved?.thread;
     if (widget.error case final error? when thread == null) {
       return Center(
         child: Padding(
@@ -1991,50 +2472,64 @@ class _WorkspaceViewState extends State<WorkspaceView>
         ),
       );
     }
-    if (_reminderThread != null && thread == null && !widget.loadingCache) {
+    if (_reminderThreadRef != null && thread == null && !widget.loadingCache) {
+      if (widget.online && _isHostLoading(_reminderThreadRef!.hostId)) {
+        return const Center(child: CircularProgressIndicator.adaptive());
+      }
       return Center(
         child: Text(_reminderUnavailable ? '通知对应的会话已不可用。' : '连接电脑后打开通知里的会话。'),
       );
     }
-    if (widget.snapshot == null) {
+    final hasAnySnapshot =
+        widget.snapshot != null || widget.multiHost?.hasAnySnapshot == true;
+    if (!hasAnySnapshot) {
       return Center(
         child: widget.online || widget.loadingCache
             ? const CircularProgressIndicator.adaptive()
             : Text(widget.connectionLabel ?? '电脑连接已断开'),
       );
     }
-    if (thread == null) {
+    if (resolved == null || thread == null) {
+      if (_selectedThreadRef != null &&
+          (widget.loadingCache ||
+              (widget.online && _isHostLoading(_selectedThreadRef!.hostId)))) {
+        return const Center(child: CircularProgressIndicator.adaptive());
+      }
       return const Center(child: Text('没有已打开的会话'));
     }
-    if (widget.timeline case final build?) {
-      return build(
-        thread,
-        widget.online,
-        (synced) {
-          if (!mounted || _thread?.id != thread.id || _draftOpen) return;
-          final id = synced ? thread.id : null;
-          if (_syncedThread != id) setState(() => _syncedThread = id);
-        },
-        (
-          visible: widget.presented && !_open && !_draftOpen,
-          visit: _visit,
-          onRunChangesChanged: (changes) {
-            if (!mounted ||
-                _thread?.id != thread.id ||
-                _draftOpen ||
-                !widget.online) {
-              return;
-            }
-            if (_runChanges != changes) setState(() => _runChanges = changes);
-          },
-        ),
-      );
+    final ref = resolved.ref;
+    final host = resolved.host;
+    final hostOnline = widget.online && (host == null || host.isInteractive);
+    final presentation = (
+      visible: widget.presented && !_open && !_draftOpen,
+      visit: _visit,
+      onRunChangesChanged: (RunChangesShortcut? changes) {
+        if (!mounted ||
+            _selectedThreadRef != ref ||
+            _draftOpen ||
+            !hostOnline) {
+          return;
+        }
+        if (_runChanges != changes) setState(() => _runChanges = changes);
+      },
+    );
+    void handleSynced(bool synced) {
+      if (!mounted || _selectedThreadRef != ref || _draftOpen) return;
+      final next = synced ? ref : null;
+      if (_syncedThreadRef != next) setState(() => _syncedThreadRef = next);
     }
-    if (!widget.online) return const SizedBox.shrink();
+
+    if (widget.scopedTimeline case final build?) {
+      return build(ref, host, thread, hostOnline, handleSynced, presentation);
+    }
+    if (widget.timeline case final build?) {
+      return build(thread, hostOnline, handleSynced, presentation);
+    }
+    if (!hostOnline) return const SizedBox.shrink();
     final theme = Theme.of(context);
     final topInset = MediaQuery.paddingOf(context).top + 54;
     return ListView(
-      key: ValueKey(thread.id),
+      key: ValueKey(ref.storageKey),
       padding: EdgeInsets.fromLTRB(16, topInset + 20, 16, 16),
       children: [
         Text(

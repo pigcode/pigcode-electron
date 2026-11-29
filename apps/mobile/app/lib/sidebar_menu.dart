@@ -1,9 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 
+import 'host_scoped_id.dart';
+import 'logical_projects.dart';
 import 'mobile_glass.dart';
 import 'mobile_sheet.dart';
 import 'mobile_status_dot.dart';
+import 'multi_host_workspace.dart';
+import 'sidebar_host_widgets.dart';
 import 'sidebar_options.dart';
 import 'theme_colors.dart';
 import 'thread_status.dart';
@@ -12,6 +18,14 @@ import 'workspace_icon.dart';
 enum _ThreadAction { pin, read, archive }
 
 enum _ProjectAction { newThread, worktrees, rename, remove }
+
+typedef _SidebarThreadItem = ({
+  String hostId,
+  MobileHostDescriptor? host,
+  MobileThreadSummary thread,
+  String? projectName,
+  String groupKey,
+});
 
 const _timeGroups = ['今天', '昨天', '最近 7 天', '最近 30 天', '更早'];
 
@@ -63,6 +77,14 @@ class SidebarMenu extends StatefulWidget {
     this.otherComputersUrgentCount = 0,
     this.activeScheduleCount = 0,
     this.pluginUpdateCount = 0,
+    this.multiHost,
+    this.selectedThreadRef,
+    this.onSelectScoped,
+    this.onNewThreadOnHost,
+    this.onRenameProjectOnHost,
+    this.onRemoveProjectOnHost,
+    this.onManageWorktreesOnHost,
+    this.commandsForHost,
   });
 
   static const newThreadMenuKey = ValueKey('sidebar-menu-new-thread');
@@ -74,6 +96,7 @@ class SidebarMenu extends StatefulWidget {
   static const otherComputersBadgeKey = ValueKey(
     'sidebar-other-computers-badge',
   );
+  static const hostsStatusPillKey = ValueKey('sidebar-hosts-status-pill');
 
   final SidebarSnapshot? snapshot;
   final String? selectedId;
@@ -99,6 +122,17 @@ class SidebarMenu extends StatefulWidget {
   final int otherComputersUrgentCount;
   final int activeScheduleCount;
   final int pluginUpdateCount;
+  final MultiHostWorkspaceData? multiHost;
+  final HostScopedId? selectedThreadRef;
+  final ValueChanged<HostScopedId>? onSelectScoped;
+  final void Function(String hostId, String? projectId)? onNewThreadOnHost;
+  final void Function(String hostId, MobileProjectSummary project)?
+  onRenameProjectOnHost;
+  final void Function(String hostId, MobileProjectSummary project)?
+  onRemoveProjectOnHost;
+  final void Function(String hostId, MobileProjectSummary project)?
+  onManageWorktreesOnHost;
+  final MobileSidebarCommands? Function(String hostId)? commandsForHost;
 
   @override
   State<SidebarMenu> createState() => _SidebarMenuState();
@@ -113,7 +147,17 @@ class _SidebarMenuState extends State<SidebarMenu> {
   double _headerHeight = 0;
   double _footerHeight = 0;
 
+  bool get _isMultiHost => widget.multiHost?.isMultiHost == true;
   bool get _canEdit => widget.online && widget.commands != null && !_updating;
+  bool get _hasNewThreadAction =>
+      widget.onNewThreadOnHost != null || widget.onNewThread != null;
+  bool get _hasWorktreesAction =>
+      widget.onManageWorktreesOnHost != null ||
+      widget.onManageWorktrees != null;
+  bool get _hasRenameAction =>
+      widget.onRenameProjectOnHost != null || widget.onRenameProject != null;
+  bool get _hasRemoveAction =>
+      widget.onRemoveProjectOnHost != null || widget.onRemoveProject != null;
   bool get _all => _arrangement.filters.length == SidebarCategory.values.length;
   bool get _attention =>
       _arrangement.filters.length == 2 &&
@@ -122,9 +166,29 @@ class _SidebarMenuState extends State<SidebarMenu> {
         SidebarCategory.unread,
       });
 
-  Future<void> _run(Future<void> Function(MobileSidebarCommands) change) async {
-    if (!_canEdit) return;
-    final commands = widget.commands!;
+  MobileSidebarCommands? _commandsForHost(String hostId) {
+    if (widget.commandsForHost case final resolve?) {
+      return resolve(hostId);
+    }
+    return hostId == localHostId ? widget.commands : null;
+  }
+
+  bool _canEditHost(String hostId) {
+    if (!widget.online || _updating) return false;
+    if (_isMultiHost) {
+      final host = widget.multiHost?.hostOf(hostId);
+      if (host == null || !host.isInteractive) return false;
+    }
+    return _commandsForHost(hostId) != null;
+  }
+
+  Future<void> _runForHost(
+    String hostId,
+    Future<void> Function(MobileSidebarCommands) change,
+  ) async {
+    if (!_canEditHost(hostId)) return;
+    final commands = _commandsForHost(hostId);
+    if (commands == null) return;
     setState(() => _updating = true);
     try {
       await change(commands);
@@ -139,7 +203,32 @@ class _SidebarMenuState extends State<SidebarMenu> {
     }
   }
 
-  Future<void> _showActions(MobileThreadSummary thread) async {
+  Future<void> _runMarkAllRead() async {
+    if (!_isMultiHost) {
+      await _runForHost(localHostId, (commands) => commands.markAllRead());
+      return;
+    }
+    if (!widget.online || _updating) return;
+    final targets = <MobileSidebarCommands>[
+      for (final host in widget.multiHost!.catalog.hosts)
+        if (host.isInteractive) ?_commandsForHost(host.id),
+    ];
+    if (targets.isEmpty) return;
+    setState(() => _updating = true);
+    try {
+      await Future.wait(targets.map((commands) => commands.markAllRead()));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('暂时无法更新会话，请重试。')));
+      }
+    } finally {
+      if (mounted) setState(() => _updating = false);
+    }
+  }
+
+  Future<void> _showActions(String hostId, MobileThreadSummary thread) async {
     final items = [
       if (!thread.archived)
         (
@@ -178,7 +267,8 @@ class _SidebarMenuState extends State<SidebarMenu> {
       ),
     );
     if (action == null || !mounted) return;
-    await _run(
+    await _runForHost(
+      hostId,
       (commands) => switch (action) {
         _ThreadAction.pin => commands.setPinned(thread.id, !thread.pinned),
         _ThreadAction.read => commands.markRead(thread.id, thread.unread),
@@ -228,19 +318,117 @@ class _SidebarMenuState extends State<SidebarMenu> {
     }
   }
 
+  Future<HostProjectBinding?> _pickBindingForGroup(
+    LogicalProjectGroup group, {
+    bool requireInteractive = true,
+  }) async {
+    if (group.bindings.length == 1) {
+      final binding = group.primary;
+      if (requireInteractive && !binding.host.isInteractive) return null;
+      return binding;
+    }
+    return showLogicalProjectHostPicker(
+      context,
+      group: group,
+      requireInteractive: requireInteractive,
+    );
+  }
+
+  void _dispatchLogicalProjectAction(
+    _ProjectAction action,
+    HostProjectBinding binding,
+  ) {
+    final hostId = binding.host.id;
+    final project = binding.project;
+    switch (action) {
+      case _ProjectAction.newThread:
+        if (widget.onNewThreadOnHost case final callback?) {
+          callback(hostId, project.id);
+        } else if (binding.host.isLocal) {
+          widget.onNewThread?.call(project.id);
+        }
+      case _ProjectAction.worktrees:
+        if (widget.onManageWorktreesOnHost case final callback?) {
+          callback(hostId, project);
+        } else if (binding.host.isLocal) {
+          widget.onManageWorktrees?.call(project);
+        }
+      case _ProjectAction.rename:
+        if (widget.onRenameProjectOnHost case final callback?) {
+          callback(hostId, project);
+        } else if (binding.host.isLocal) {
+          widget.onRenameProject?.call(project);
+        }
+      case _ProjectAction.remove:
+        if (widget.onRemoveProjectOnHost case final callback?) {
+          callback(hostId, project);
+        } else if (binding.host.isLocal) {
+          widget.onRemoveProject?.call(project);
+        }
+    }
+  }
+
+  Future<void> _handleLogicalProjectNewThread(LogicalProjectGroup group) async {
+    final binding = await _pickBindingForGroup(group, requireInteractive: true);
+    if (!mounted || binding == null) return;
+    _dispatchLogicalProjectAction(_ProjectAction.newThread, binding);
+  }
+
+  Future<void> _showLogicalProjectActions(LogicalProjectGroup group) async {
+    final items = [
+      if (_hasNewThreadAction)
+        (WorkspaceGlyph.compose, '新建会话', _ProjectAction.newThread),
+      if (_hasWorktreesAction)
+        (WorkspaceGlyph.folderOpen, '管理 worktree', _ProjectAction.worktrees),
+      if (_hasRenameAction)
+        (WorkspaceGlyph.pencil, '重命名项目', _ProjectAction.rename),
+      if (_hasRemoveAction)
+        (WorkspaceGlyph.archive, '从列表移除', _ProjectAction.remove),
+    ];
+    if (items.isEmpty) return;
+    final action = await showMobileSheet<_ProjectAction>(
+      context,
+      title: group.name,
+      content: (sheet) => SliverList.builder(
+        itemCount: items.length,
+        itemBuilder: (_, index) {
+          final (glyph, label, value) = items[index];
+          return MobileSheetAction(
+            glyph: glyph,
+            label: label,
+            dividerAbove: index > 0,
+            onTap: () => Navigator.pop(sheet, value),
+          );
+        },
+      ),
+    );
+    if (!mounted || action == null) return;
+    final binding = await _pickBindingForGroup(group, requireInteractive: true);
+    if (!mounted || binding == null) return;
+    _dispatchLogicalProjectAction(action, binding);
+  }
+
   Future<void> _showOptions() async {
-    final unread =
-        widget.snapshot?.threads.any((thread) => thread.unread) ?? false;
+    final canMarkAllRead = _isMultiHost
+        ? widget.multiHost!.allThreads.any(
+            (item) =>
+                item.thread.unread &&
+                item.host.isInteractive &&
+                _canEditHost(item.host.id),
+          )
+        : _canEdit &&
+              (widget.snapshot?.threads.any((thread) => thread.unread) ??
+                  false);
     final markAll = await showSidebarOptions(
       context,
       current: _arrangement,
-      canMarkAllRead: _canEdit && unread,
+      canMarkAllRead: canMarkAllRead,
       onChanged: (arrangement) {
         if (mounted) setState(() => _arrangement = arrangement);
       },
     );
     if (mounted && markAll == true) {
-      await _run((commands) => commands.markAllRead());
+      await _runMarkAllRead();
     }
   }
 
@@ -294,12 +482,68 @@ class _SidebarMenuState extends State<SidebarMenu> {
     final connectionText = widget.online
         ? '已连接'
         : widget.connectionLabel?.split(' · ').first ?? '电脑离线';
+    final isMultiHost = _isMultiHost;
+    final multiHost = widget.multiHost;
     final snapshot = widget.snapshot;
     final projects = snapshot?.projects ?? const <MobileProjectSummary>[];
     final names = {for (final project in projects) project.id: project.name};
-    final shown = (snapshot?.threads ?? const <MobileThreadSummary>[]).where((
-      thread,
-    ) {
+    final logicalGroups = isMultiHost
+        ? groupLogicalProjects(multiHost!.allProjectBindings)
+        : const <LogicalProjectGroup>[];
+    final groupByHostProject = <(String, String), LogicalProjectGroup>{};
+    final groupByKey = <String, LogicalProjectGroup>{};
+    final rawProjectNames = <(String, String), String>{};
+    if (isMultiHost) {
+      for (final group in logicalGroups) {
+        groupByKey[group.key] = group;
+        for (final binding in group.bindings.values) {
+          groupByHostProject[(binding.host.id, binding.project.id)] = group;
+        }
+      }
+      for (final binding in multiHost!.allProjectBindings) {
+        rawProjectNames[(binding.host.id, binding.project.id)] =
+            binding.project.name;
+      }
+    }
+
+    final allItems = <_SidebarThreadItem>[
+      if (isMultiHost)
+        for (final entry in multiHost!.allThreads)
+          () {
+            final hostId = entry.host.id;
+            final thread = entry.thread;
+            final rawName = rawProjectNames[(hostId, thread.projectId)];
+            final directGroup = groupByHostProject[(hostId, thread.projectId)];
+            final fallbackGroup =
+                directGroup ??
+                (rawName != null
+                    ? groupByKey[normalizeLogicalProjectKey(rawName)]
+                    : null);
+            return (
+              hostId: hostId,
+              host: entry.host,
+              thread: thread,
+              projectName: fallbackGroup?.name ?? rawName,
+              groupKey: fallbackGroup?.key ?? '$hostId:${thread.projectId}',
+            );
+          }()
+      else
+        for (final thread in snapshot?.threads ?? const <MobileThreadSummary>[])
+          (
+            hostId: localHostId,
+            host: null,
+            thread: thread,
+            projectName: names[thread.projectId],
+            groupKey: thread.projectId,
+          ),
+    ];
+
+    final hasAnySnapshot = isMultiHost
+        ? multiHost!.hasAnySnapshot
+        : snapshot != null;
+
+    final shown = allItems.where((item) {
+      final thread = item.thread;
       if (thread.archived != _arrangement.archived) return false;
       if (!_arrangement.archived &&
           !_arrangement.filters.contains(_category(thread)) &&
@@ -307,43 +551,55 @@ class _SidebarMenuState extends State<SidebarMenu> {
               thread.unread)) {
         return false;
       }
+      if (_query.isEmpty) return true;
       return thread.title.toLowerCase().contains(_query) ||
-          (names[thread.projectId] ?? '').toLowerCase().contains(_query);
+          (item.projectName ?? '').toLowerCase().contains(_query) ||
+          (item.host?.name.toLowerCase().contains(_query) ?? false);
     }).toList();
     shown.sort((a, b) {
       final rank = switch (_arrangement.sort) {
         SidebarSort.recent => 0,
-        SidebarSort.title => a.title.toLowerCase().compareTo(
-          b.title.toLowerCase(),
+        SidebarSort.title => a.thread.title.toLowerCase().compareTo(
+          b.thread.title.toLowerCase(),
         ),
-        SidebarSort.status => _category(a).index.compareTo(_category(b).index),
+        SidebarSort.status => _category(
+          a.thread,
+        ).index.compareTo(_category(b.thread).index),
       };
       if (rank != 0) return rank;
-      final updated = b.updatedAt.compareTo(a.updatedAt);
-      return updated == 0 ? a.id.compareTo(b.id) : updated;
+      final updated = b.thread.updatedAt.compareTo(a.thread.updatedAt);
+      if (updated != 0) return updated;
+      final idCmp = a.thread.id.compareTo(b.thread.id);
+      return idCmp == 0 ? a.hostId.compareTo(b.hostId) : idCmp;
     });
     final pinned = shown
-        .where((thread) => thread.pinned && !thread.archived)
+        .where((item) => item.thread.pinned && !item.thread.archived)
         .toList();
-    final matchingProjects = shown.map((thread) => thread.projectId).toSet();
-    final grouped = <String, List<MobileThreadSummary>>{};
+    final matchingGroups = shown.map((item) => item.groupKey).toSet();
+    final grouped = <String, List<_SidebarThreadItem>>{};
     final now = DateTime.now();
-    for (final thread in shown) {
+    for (final item in shown) {
+      final thread = item.thread;
       if (!thread.pinned || thread.archived) {
         final group = switch (_arrangement.grouping) {
-          SidebarGrouping.project => thread.projectId,
+          SidebarGrouping.project => item.groupKey,
           SidebarGrouping.time => _timeGroup(thread, now),
           SidebarGrouping.status =>
             thread.unread && _category(thread) == SidebarCategory.unread
                 ? '需要处理'
                 : sidebarCategoryLabels[_category(thread)]!,
         };
-        grouped.putIfAbsent(group, () => []).add(thread);
+        grouped.putIfAbsent(group, () => []).add(item);
       }
     }
 
-    Widget row(MobileThreadSummary thread, {bool nested = false}) {
-      final marker = widget.online ? threadMarker(thread) : null;
+    Widget row(_SidebarThreadItem item, {bool nested = false}) {
+      final thread = item.thread;
+      final host = item.host;
+      final hostLive = isMultiHost
+          ? (widget.online && (multiHost!.entryOf(item.hostId)?.live ?? false))
+          : widget.online;
+      final marker = hostLive ? threadMarker(thread) : null;
       final markerColor = switch (thread.status) {
         MobileThreadStatus.failed => colors.error,
         MobileThreadStatus.waitingApproval => colors.attention,
@@ -351,12 +607,16 @@ class _SidebarMenuState extends State<SidebarMenu> {
         MobileThreadStatus.queued => colors.running,
         _ => colors.muted,
       };
-      final selected = widget.selectedId == thread.id;
+      final selected = widget.selectedThreadRef != null
+          ? widget.selectedThreadRef!.hostId == item.hostId &&
+                widget.selectedThreadRef!.id == thread.id
+          : item.hostId == localHostId && widget.selectedId == thread.id;
       final titleStyle = TextStyle(
         fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
         color: thread.archived ? colors.muted : colors.foreground,
         letterSpacing: isIOS ? -.29 : 0,
       );
+      final canEditRow = _canEditHost(item.hostId);
       return Semantics(
         selected: selected,
         button: true,
@@ -364,8 +624,17 @@ class _SidebarMenuState extends State<SidebarMenu> {
           type: MaterialType.transparency,
           child: InkWell(
             borderRadius: BorderRadius.circular(12),
-            onTap: () => widget.onSelect(thread.id),
-            onLongPress: _canEdit ? () => _showActions(thread) : null,
+            onTap: () {
+              final ref = HostScopedId(item.hostId, thread.id);
+              if (widget.onSelectScoped case final selectScoped?) {
+                selectScoped(ref);
+              } else {
+                widget.onSelect(thread.id);
+              }
+            },
+            onLongPress: canEditRow
+                ? () => _showActions(item.hostId, thread)
+                : null,
             child: Ink(
               decoration: BoxDecoration(
                 color: selected ? colors.selected : Colors.transparent,
@@ -402,7 +671,16 @@ class _SidebarMenuState extends State<SidebarMenu> {
                                 thread.title,
                                 labelStyle(15).merge(titleStyle),
                               ),
-                            if (names[thread.projectId] case final project?
+                            if (isMultiHost && host != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 1),
+                                child: SidebarThreadHostMeta(
+                                  host: host,
+                                  online: widget.online,
+                                  prefixText: nested ? null : item.projectName,
+                                ),
+                              )
+                            else if (item.projectName case final project?
                                 when !nested)
                               line(
                                 project,
@@ -624,6 +902,20 @@ class _SidebarMenuState extends State<SidebarMenu> {
           ],
         ),
       ),
+      if (isMultiHost)
+        SidebarHostsStatusPill(
+          key: SidebarMenu.hostsStatusPillKey,
+          data: multiHost!,
+          online: widget.online,
+          onTap: () => unawaited(
+            showMultiHostStatusSheet(
+              context,
+              catalog: multiHost.catalog,
+              entriesByHost: multiHost.entriesByHost,
+              online: widget.online,
+            ),
+          ),
+        ),
       if (_searching)
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -790,7 +1082,7 @@ class _SidebarMenuState extends State<SidebarMenu> {
         ],
         if (pinned.isNotEmpty) ...[
           groupLabel('置顶'),
-          for (final thread in pinned) row(thread),
+          for (final item in pinned) row(item),
         ],
         groupLabel(
           _arrangement.archived
@@ -800,9 +1092,148 @@ class _SidebarMenuState extends State<SidebarMenu> {
               : '会话',
           withOptions: true,
         ),
-        if (_arrangement.grouping == SidebarGrouping.project)
+        if (_arrangement.grouping == SidebarGrouping.project && isMultiHost)
+          for (final group in logicalGroups)
+            if (matchingGroups.contains(group.key) ||
+                (!_arrangement.archived &&
+                    _all &&
+                    (group.name.toLowerCase().contains(_query) ||
+                        group.hosts.any(
+                          (h) => h.name.toLowerCase().contains(_query),
+                        )))) ...[
+              if (_arrangement.archived)
+                ListTile(title: Text(group.name), dense: true)
+              else
+                Builder(
+                  builder: (_) {
+                    final hasInteractiveHost = group.hosts.any(
+                      (host) => host.isInteractive,
+                    );
+                    final canManageGroup =
+                        widget.online &&
+                        hasInteractiveHost &&
+                        (_hasWorktreesAction ||
+                            _hasRenameAction ||
+                            _hasRemoveAction);
+                    final canNewThread =
+                        widget.online &&
+                        hasInteractiveHost &&
+                        _hasNewThreadAction;
+                    return Row(
+                      children: [
+                        Expanded(
+                          child: InkWell(
+                            onTap: () => setState(() {
+                              if (!_collapsed.remove(group.key)) {
+                                _collapsed.add(group.key);
+                              }
+                            }),
+                            onLongPress: (canManageGroup || canNewThread)
+                                ? () => _showLogicalProjectActions(group)
+                                : null,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 44),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 7,
+                                ),
+                                child: Row(
+                                  children: [
+                                    IconTheme(
+                                      data: IconThemeData(
+                                        color: colors.secondaryText,
+                                      ),
+                                      child: WorkspaceIcon(
+                                        _collapsed.contains(group.key)
+                                            ? WorkspaceGlyph.folder
+                                            : WorkspaceGlyph.folderOpen,
+                                        size: 18,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Flexible(
+                                      child: alignedLabel(
+                                        Text(
+                                          group.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: labelStyle(15),
+                                        ),
+                                        const Offset(0, -1 / 3),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    SidebarProjectHostDots(
+                                      hosts: group.hosts,
+                                      online: widget.online,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    IconTheme(
+                                      data: IconThemeData(color: colors.faint),
+                                      child: RotatedBox(
+                                        quarterTurns:
+                                            _collapsed.contains(group.key)
+                                            ? 3
+                                            : 0,
+                                        child: const WorkspaceIcon(
+                                          WorkspaceGlyph.chevronDown,
+                                          size: 14,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (canManageGroup)
+                          SizedBox.square(
+                            dimension: size < 40 ? size : 40,
+                            child: IconButton(
+                              key: ValueKey(
+                                'sidebar-project-more-${group.key}',
+                              ),
+                              tooltip: '${group.name}更多操作',
+                              onPressed: () =>
+                                  _showLogicalProjectActions(group),
+                              color: colors.muted,
+                              padding: EdgeInsets.zero,
+                              icon: const Icon(Icons.more_horiz, size: 18),
+                            ),
+                          ),
+                        if (canNewThread)
+                          SizedBox.square(
+                            dimension: size < 44 ? size : 44,
+                            child: IconButton(
+                              key: ValueKey('sidebar-project-new-${group.key}'),
+                              tooltip: '在${group.name}新建会话',
+                              onPressed: () =>
+                                  _handleLogicalProjectNewThread(group),
+                              color: colors.muted,
+                              padding: const EdgeInsetsDirectional.only(end: 9),
+                              alignment: AlignmentDirectional.centerEnd,
+                              icon: const WorkspaceIcon(
+                                WorkspaceGlyph.plus,
+                                size: 18,
+                              ),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              if (_arrangement.archived ||
+                  !_collapsed.contains(group.key) ||
+                  _query.isNotEmpty)
+                for (final item
+                    in grouped[group.key] ?? const <_SidebarThreadItem>[])
+                  row(item, nested: true),
+            ],
+        if (_arrangement.grouping == SidebarGrouping.project && !isMultiHost)
           for (final project in projects)
-            if (matchingProjects.contains(project.id) ||
+            if (matchingGroups.contains(project.id) ||
                 (!_arrangement.archived &&
                     _all &&
                     project.name.toLowerCase().contains(_query))) ...[
@@ -896,20 +1327,20 @@ class _SidebarMenuState extends State<SidebarMenu> {
               if (_arrangement.archived ||
                   !_collapsed.contains(project.id) ||
                   _query.isNotEmpty)
-                for (final thread
-                    in grouped[project.id] ?? const <MobileThreadSummary>[])
-                  row(thread, nested: true),
+                for (final item
+                    in grouped[project.id] ?? const <_SidebarThreadItem>[])
+                  row(item, nested: true),
             ],
         if (_arrangement.grouping != SidebarGrouping.project)
           for (final label
               in _arrangement.grouping == SidebarGrouping.time
                   ? _timeGroups
                   : const ['需要处理', '出错', '进行中', '已完成'])
-            if (grouped[label] case final threads?) ...[
+            if (grouped[label] case final items?) ...[
               ListTile(title: Text(label), dense: true),
-              for (final thread in threads) row(thread),
+              for (final item in items) row(item),
             ],
-        if (snapshot != null && shown.isEmpty)
+        if (hasAnySnapshot && shown.isEmpty)
           Padding(
             padding: const EdgeInsets.all(12),
             child: Text(
@@ -1089,7 +1520,11 @@ class _SidebarMenuState extends State<SidebarMenu> {
               );
             }
             final mediaPadding = MediaQuery.paddingOf(context);
-            final topFallback = mediaPadding.top + 56 + (_searching ? 56 : 0);
+            final topFallback =
+                mediaPadding.top +
+                56 +
+                (isMultiHost ? 44 : 0) +
+                (_searching ? 56 : 0);
             final bottomFallback = mediaPadding.bottom + 68;
             final listTop = _headerHeight > 0 ? _headerHeight : topFallback;
             final listBottom =
