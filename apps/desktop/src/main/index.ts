@@ -101,6 +101,7 @@ function registerRemoteHostIpc(): void {
       hosts: manager.listSummaries(),
       defaults: manager.getDefaults(),
       pairing: manager.getPairingState(),
+      localBadgeColor: manager.getLocalBadgeColor(),
     }
   })
   ipcMain.handle("pigcode:hosts-local-key", (_event, hostKey: unknown) => {
@@ -224,6 +225,7 @@ const hosts = createHostSupervisor({
     attachAttachmentThumbnails(host.controlPort)
     reminders.attach(host.controlPort)
     syncDesktopPreviewUrls(host.controlPort)
+    getRemoteHosts().attachLocalHostBridge(host.connectRemoteHostsBridge())
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
       mainWindow.webContents.postMessage("pigcode:port", null, [host.connectPage()])
     }

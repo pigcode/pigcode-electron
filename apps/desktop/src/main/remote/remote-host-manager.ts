@@ -23,6 +23,7 @@ import {
   RemoteConnectError,
   type RemoteNoiseSession,
 } from "./remote-noise-client"
+import { RemoteMobileProxyBridge, buildRemoteHostDescriptors } from "./remote-mobile-proxy-bridge"
 import {
   bindRemoteSessionPort,
   detectDesktopPlatform,
@@ -37,6 +38,8 @@ export interface RemoteHostManagerDeps {
   cipher?: RelayCredentialCipher | undefined
   localName?: string | undefined
   localPlatform?: DesktopPlatform | undefined
+  snapshotDebounceMs?: number | undefined
+  snapshotRpcTimeoutMs?: number | undefined
   createChannel: () => ChannelPair
   onHostsChanged?: ((hosts: HostSummary[], defaults: HostDefaults) => void) | undefined
   onPairingChanged?: ((state: HostOutboundPairingStatus) => void) | undefined
@@ -50,6 +53,7 @@ interface LiveHostEntry {
   lastError: string | null
   session: RemoteNoiseSession | undefined
   portBinding: PortLike | undefined
+  mobileBridgeCleanup: (() => void) | undefined
   retryTimer: ReturnType<typeof setTimeout> | undefined
   retries: number
   connectingController: AbortController | undefined
@@ -57,21 +61,33 @@ interface LiveHostEntry {
 
 const BACKOFF_MS = [2_000, 5_000, 15_000, 30_000]
 
-export class RemoteHostManager {
-  private readonly store: RemoteHostStore
-  private readonly localName: string
-  private readonly localPlatform: DesktopPlatform
-  private readonly live = new Map<string, LiveHostEntry>()
-  private localHostKey: string | null = null
-  private pairingController: AbortController | undefined
-  private pairingState: HostOutboundPairingStatus = {
+function pairingStatus(patch: Partial<HostOutboundPairingStatus> = {}): HostOutboundPairingStatus {
+  return {
     state: "idle",
     hostName: null,
     hostKey: null,
     verificationCode: null,
     hostId: null,
     errorCode: null,
+    ...patch,
   }
+}
+
+function connectErrorToStatus(code: string): HostConnectionStatus {
+  if (code === "revoked") return "revoked"
+  if (code === "token-rejected") return "auth-failed"
+  return code === "incompatible" ? "incompatible" : "offline"
+}
+
+export class RemoteHostManager {
+  private readonly store: RemoteHostStore
+  private readonly mobileBridge: RemoteMobileProxyBridge
+  private readonly localName: string
+  private readonly localPlatform: DesktopPlatform
+  private readonly live = new Map<string, LiveHostEntry>()
+  private localHostKey: string | null = null
+  private pairingController: AbortController | undefined
+  private pairingState: HostOutboundPairingStatus = pairingStatus()
   private disposed = false
 
   constructor(private readonly deps: RemoteHostManagerDeps) {
@@ -81,6 +97,32 @@ export class RemoteHostManager {
     for (const saved of this.store.listHosts()) {
       this.ensureEntry(saved)
     }
+    this.mobileBridge = new RemoteMobileProxyBridge({
+      profileDir: deps.profileDir,
+      getCatalog: () => ({
+        defaultTargetHostId: this.store.getDefaultTargetHostId(),
+        localBadgeColor: this.store.getLocalBadgeColor(),
+        remoteHosts: buildRemoteHostDescriptors(
+          this.store.listHosts(),
+          (id) => this.live.get(id)?.session,
+          (id) => this.live.get(id)?.status,
+        ),
+      }),
+      getLiveSession: (id) => this.live.get(id)?.session,
+      getHostStatus: (id) =>
+        this.live.get(id)?.status ?? (this.store.findHost(id) ? "offline" : undefined),
+      snapshotDebounceMs: deps.snapshotDebounceMs,
+      snapshotRpcTimeoutMs: deps.snapshotRpcTimeoutMs,
+    })
+  }
+
+  /** 绑定与本地 Host A 通信的多主机手机代理桥接端口。 */
+  attachLocalHostBridge(port: PortLike): void {
+    this.mobileBridge.attachLocalHostBridge(port)
+  }
+
+  getLocalBadgeColor(): HostBadgeColor {
+    return this.store.getLocalBadgeColor()
   }
 
   /** 启动后异步触发已保存远程主机的自动重连。 */
@@ -151,47 +193,22 @@ export class RemoteHostManager {
 
     const parsed = parseDesktopPairingInput(input.link)
     if (!parsed.ok) {
-      return this.setPairingState({
-        state: "failed",
-        hostName: null,
-        hostKey: null,
-        verificationCode: null,
-        hostId: null,
-        errorCode: parsed.code,
-      })
+      return this.setPairingState(pairingStatus({ state: "failed", errorCode: parsed.code }))
     }
     const { payload } = parsed
-    if (Date.now() > payload.expiresAt) {
-      return this.setPairingState({
-        state: "failed",
-        hostName: payload.hostName,
-        hostKey: payload.hostKey,
-        verificationCode: null,
-        hostId: null,
-        errorCode: "expired",
-      })
-    }
-    if (this.localHostKey && payload.hostKey === this.localHostKey) {
-      return this.setPairingState({
-        state: "failed",
-        hostName: payload.hostName,
-        hostKey: payload.hostKey,
-        verificationCode: null,
-        hostId: null,
-        errorCode: "self-pairing",
-      })
-    }
+    const fail = (errorCode: string, hostName = payload.hostName) =>
+      this.setPairingState(
+        pairingStatus({ state: "failed", hostName, hostKey: payload.hostKey, errorCode }),
+      )
+    if (Date.now() > payload.expiresAt) return fail("expired")
+    if (this.localHostKey && payload.hostKey === this.localHostKey) return fail("self-pairing")
 
     const controller = new AbortController()
     this.pairingController = controller
-    this.setPairingState({
-      state: "connecting",
-      hostName: input.customName?.trim() || payload.hostName,
-      hostKey: payload.hostKey,
-      verificationCode: null,
-      hostId: null,
-      errorCode: null,
-    })
+    const displayName = input.customName?.trim() || payload.hostName
+    this.setPairingState(
+      pairingStatus({ state: "connecting", hostName: displayName, hostKey: payload.hostKey }),
+    )
 
     try {
       const clientIdentity = await this.store.getOrCreateClientIdentity()
@@ -203,16 +220,16 @@ export class RemoteHostManager {
         localName: this.localName,
         localPlatform: this.localPlatform,
         signal: controller.signal,
-        onVerify: (code) => {
+        onVerify: (verificationCode) => {
           if (this.pairingController !== controller || controller.signal.aborted) return
-          this.setPairingState({
-            state: "verify",
-            hostName: input.customName?.trim() || payload.hostName,
-            hostKey: payload.hostKey,
-            verificationCode: code,
-            hostId: null,
-            errorCode: null,
-          })
+          this.setPairingState(
+            pairingStatus({
+              state: "verify",
+              hostName: displayName,
+              hostKey: payload.hostKey,
+              verificationCode,
+            }),
+          )
         },
       })
 
@@ -221,11 +238,10 @@ export class RemoteHostManager {
         return this.pairingState
       }
 
-      const kind = RemoteHostStore.normalizeKind(session.runtime)
       const stored = await this.store.upsertHost({
         name: input.customName?.trim() || session.hostName || payload.hostName,
         hostKey: payload.hostKey,
-        kind,
+        kind: RemoteHostStore.normalizeKind(session.runtime),
         badgeColor: input.badgeColor,
         relayAddress: payload.address,
         relayToken: payload.token,
@@ -236,43 +252,25 @@ export class RemoteHostManager {
 
       this.pairingController = undefined
       this.installLiveSession(stored, session)
-      return this.setPairingState({
-        state: "paired",
-        hostName: stored.name,
-        hostKey: stored.hostKey,
-        verificationCode: null,
-        hostId: stored.id,
-        errorCode: null,
-      })
+      return this.setPairingState(
+        pairingStatus({
+          state: "paired",
+          hostName: stored.name,
+          hostKey: stored.hostKey,
+          hostId: stored.id,
+        }),
+      )
     } catch (error) {
       if (this.pairingController === controller) this.pairingController = undefined
       if (controller.signal.aborted) return this.pairingState
-      const errorCode = error instanceof RemoteConnectError ? error.code : "unreachable"
-      return this.setPairingState({
-        state: "failed",
-        hostName: input.customName?.trim() || payload.hostName,
-        hostKey: payload.hostKey,
-        verificationCode: null,
-        hostId: null,
-        errorCode,
-      })
+      return fail(error instanceof RemoteConnectError ? error.code : "unreachable", displayName)
     }
   }
 
   cancelPairing(resetToIdle = true): HostOutboundPairingStatus {
     this.pairingController?.abort()
     this.pairingController = undefined
-    if (resetToIdle) {
-      return this.setPairingState({
-        state: "idle",
-        hostName: null,
-        hostKey: null,
-        verificationCode: null,
-        hostId: null,
-        errorCode: null,
-      })
-    }
-    return this.pairingState
+    return resetToIdle ? this.setPairingState(pairingStatus()) : this.pairingState
   }
 
   async reconnectHost(id: string): Promise<HostSummary | null> {
@@ -295,6 +293,11 @@ export class RemoteHostManager {
   }
 
   setBadgeColor(id: string, color: HostBadgeColor): HostSummary | null {
+    if (id === HOST_LOCAL_ID) {
+      this.store.setLocalBadgeColor(color)
+      this.emitHostsChanged()
+      return null
+    }
     const updated = this.store.setBadgeColor(id, color)
     if (!updated) return null
     this.emitHostsChanged()
@@ -304,13 +307,12 @@ export class RemoteHostManager {
   removeHost(id: string): boolean {
     const entry = this.live.get(id)
     if (entry) {
-      clearTimeout(entry.retryTimer)
-      entry.connectingController?.abort()
-      entry.portBinding?.close()
-      entry.session?.close()
+      const prevSession = this.teardownEntry(entry)
       this.live.delete(id)
+      prevSession?.close()
     }
     const removed = this.store.removeHost(id)
+    if (entry || removed) this.mobileBridge.handleHostRemoved(id)
     if (removed) this.emitHostsChanged()
     return removed
   }
@@ -319,11 +321,9 @@ export class RemoteHostManager {
     this.disposed = true
     this.pairingController?.abort()
     this.pairingController = undefined
+    this.mobileBridge.dispose()
     for (const entry of this.live.values()) {
-      clearTimeout(entry.retryTimer)
-      entry.connectingController?.abort()
-      entry.portBinding?.close()
-      entry.session?.close()
+      this.teardownEntry(entry)?.close()
     }
     this.live.clear()
   }
@@ -372,14 +372,7 @@ export class RemoteHostManager {
       if (entry.connectingController === controller) entry.connectingController = undefined
       if (controller.signal.aborted || this.disposed) return
       const code = error instanceof RemoteConnectError ? error.code : "unreachable"
-      entry.status =
-        code === "revoked"
-          ? "revoked"
-          : code === "token-rejected"
-            ? "auth-failed"
-            : code === "incompatible"
-              ? "incompatible"
-              : "offline"
+      entry.status = connectErrorToStatus(code)
       entry.lastError = error instanceof Error ? error.message : String(error)
       entry.latencyMs = null
       this.emitHostsChanged()
@@ -399,6 +392,7 @@ export class RemoteHostManager {
         lastError: null,
         session: undefined,
         portBinding: undefined,
+        mobileBridgeCleanup: undefined,
         retryTimer: undefined,
         retries: 0,
         connectingController: undefined,
@@ -408,15 +402,27 @@ export class RemoteHostManager {
     return entry
   }
 
-  private installLiveSession(saved: StoredRemoteHost, session: RemoteNoiseSession): void {
-    const entry = this.ensureEntry(saved)
+  private teardownEntry(entry: LiveHostEntry): RemoteNoiseSession | undefined {
     clearTimeout(entry.retryTimer)
     entry.retryTimer = undefined
     entry.connectingController?.abort()
     entry.connectingController = undefined
     entry.portBinding?.close()
     entry.portBinding = undefined
-    entry.session?.close()
+    entry.mobileBridgeCleanup?.()
+    entry.mobileBridgeCleanup = undefined
+    const prev = entry.session
+    entry.session = undefined
+    return prev
+  }
+
+  private installLiveSession(saved: StoredRemoteHost, session: RemoteNoiseSession): void {
+    const entry = this.ensureEntry(saved)
+    const prevSession = this.teardownEntry(entry)
+    if (prevSession) {
+      this.mobileBridge.handleHostDisconnected(saved.id)
+      prevSession.close()
+    }
 
     entry.session = session
     entry.status = "connected"
@@ -427,16 +433,16 @@ export class RemoteHostManager {
 
     session.onClose((reason) => {
       if (entry.session !== session || this.disposed) return
-      entry.session = undefined
-      entry.portBinding?.close()
-      entry.portBinding = undefined
+      this.teardownEntry(entry)
       entry.latencyMs = null
       entry.status = reason === "revoked" ? "revoked" : "offline"
       entry.lastError = reason === "revoked" ? "revoked by remote host" : null
+      this.mobileBridge.handleHostDisconnected(saved.id)
       this.emitHostsChanged()
       if (reason !== "revoked") this.scheduleReconnect(saved.id, entry)
     })
 
+    entry.mobileBridgeCleanup = this.mobileBridge.attachRemoteSession(saved.id, session)
     this.attachEntryPort(saved.id, entry)
     this.emitHostsChanged()
   }
@@ -467,5 +473,6 @@ export class RemoteHostManager {
 
   private emitHostsChanged(): void {
     this.deps.onHostsChanged?.(this.listSummaries(), this.getDefaults())
+    this.mobileBridge.syncCatalog()
   }
 }

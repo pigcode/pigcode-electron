@@ -13,6 +13,8 @@ export interface HostProcess {
    * Host 只服务最新的连接。Host 已经退出时返回的端口没有人应答，新 Host 起来后会再给页面一个。
    */
   connectPage(): MessagePortMain
+  /** 为多主机手机代理开一条与本地 Host 通信的专用桥接通道，返回 main 持有的一端。 */
+  connectRemoteHostsBridge(): MessagePortMain
   /** 通知 Host 清理后退出；Host 退出或超时被强制结束后完成。 */
   stop(reason?: "exited" | "restarting"): Promise<void>
 }
@@ -83,6 +85,12 @@ export function startHostProcess(entry: string, profileDir: string): HostProcess
       const page = new MessageChannelMain()
       if (!exited) child.postMessage({ type: "page" }, [page.port1])
       return page.port2
+    },
+    connectRemoteHostsBridge() {
+      const bridge = new MessageChannelMain()
+      if (!exited) child.postMessage({ type: "remote-hosts-bridge" }, [bridge.port1])
+      else bridge.port1.close()
+      return bridge.port2
     },
     stop(reason = "exited") {
       return new Promise((resolve) => {

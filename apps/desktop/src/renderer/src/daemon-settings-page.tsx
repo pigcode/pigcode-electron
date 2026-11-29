@@ -136,9 +136,10 @@ export function DaemonSettingsPage({ deps }: { deps: CoreDeps }) {
   function pickBadgeColor(color: HostBadgeColor) {
     if (isLocal) {
       scope.hostPool.setLocalBadgeColor(color)
+      void window.pigcodeNative?.hosts?.setBadgeColor?.(HOST_LOCAL_ID, color)
       return
     }
-    void window.pigcodeNative?.hosts?.setBadgeColor(targetHost.id, color)
+    void window.pigcodeNative?.hosts?.setBadgeColor?.(targetHost.id, color)
   }
 
   const address = draftAddress ?? savedRelay?.address ?? ""
