@@ -47,6 +47,7 @@ export interface RemoteNoiseSession {
   readonly hostName: string
   readonly runtime: HostRuntimeKind
   readonly lanAddresses: string[]
+  readonly features: readonly string[]
   send(message: unknown): void
   onMessage(listener: (message: unknown) => void): () => void
   onClose(listener: (reason: "closed" | "revoked") => void): () => void
@@ -293,6 +294,7 @@ function buildLiveSession(
     hostName: welcome.hostName,
     runtime: welcome.runtime ?? "desktop",
     lanAddresses: welcome.lanAddresses ?? [],
+    features: [...(welcome.features ?? [])],
     send(message) {
       if (closed) throw new Error("remote session closed")
       sendEncryptedJson(ws, noise, message)

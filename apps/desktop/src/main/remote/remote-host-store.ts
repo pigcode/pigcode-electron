@@ -208,6 +208,17 @@ export class RemoteHostStore {
     return true
   }
 
+  getLocalBadgeColor(): HostBadgeColor {
+    return this.data.localBadgeColor
+  }
+
+  setLocalBadgeColor(color: HostBadgeColor): HostBadgeColor {
+    const validated = hostBadgeColorSchema.parse(color)
+    this.data = { ...this.data, localBadgeColor: validated }
+    this.persist()
+    return validated
+  }
+
   getDefaultTargetHostId(): string {
     const id = this.data.defaultTargetHostId
     if (id === HOST_LOCAL_ID || this.findHost(id)) return id

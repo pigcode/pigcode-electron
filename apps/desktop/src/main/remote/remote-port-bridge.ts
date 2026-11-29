@@ -21,6 +21,28 @@ export function detectDesktopPlatform(raw: NodeJS.Platform = process.platform): 
   return "linux"
 }
 
+export const MAIN_SNAPSHOT_ID_PREFIX = "__main_snapshot__:"
+
+/** 判断消息是否属于 Electron Main 内部通道（手机代理、远端提醒、内部快照 RPC），双向均禁止经过桌面 Renderer。 */
+export function isMainInternalRemoteMessage(msg: unknown): boolean {
+  if (typeof msg !== "object" || msg === null || Array.isArray(msg)) return false
+  const record = msg as Record<string, unknown>
+  if (
+    typeof record.type === "string" &&
+    (record.type.startsWith("desktop.mobileProxy.") || record.type === "desktop.reminder")
+  ) {
+    return true
+  }
+  if (
+    record.jsonrpc === "2.0" &&
+    typeof record.id === "string" &&
+    record.id.startsWith(MAIN_SNAPSHOT_ID_PREFIX)
+  ) {
+    return true
+  }
+  return false
+}
+
 /** 将远端 Noise 会话双向绑定到一对 MessagePort 上。 */
 export function bindRemoteSessionPort(
   createChannel: () => ChannelPair,
@@ -29,6 +51,7 @@ export function bindRemoteSessionPort(
 ): PortLike {
   const { port1, port2 } = createChannel()
   const unsubscribeSession = session.onMessage((msg) => {
+    if (isMainInternalRemoteMessage(msg)) return
     try {
       port1.postMessage(msg)
     } catch {
@@ -36,6 +59,7 @@ export function bindRemoteSessionPort(
     }
   })
   const onPortMsg = (ev: { data: unknown }) => {
+    if (isMainInternalRemoteMessage(ev.data)) return
     try {
       session.send(ev.data)
     } catch {
