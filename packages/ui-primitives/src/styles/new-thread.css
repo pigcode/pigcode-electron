@@ -92,6 +92,7 @@
   cursor: default;
 }
 .composer-frame-bar .chip-btn.draft-project[data-static]:hover {
+  background: none;
   color: var(--fg-2);
 }
 .composer-frame-bar .chip-btn.draft-project[data-static]:hover > .ic:first-child {
