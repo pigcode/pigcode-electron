@@ -32,6 +32,7 @@ import {
 import type { Context } from "cordis"
 import { AttachmentStore } from "../storage/attachment-store"
 import { requireMobileThread } from "./command-receipts"
+import { matchesRevokedOwnerKey, proxiedReceiptOwnerPrefix } from "./mobile-device-access"
 import { mobileParams, MobileRequestError } from "./request-error"
 
 export const MOBILE_MAX_CONCURRENT_UPLOADS = 4
@@ -114,12 +115,12 @@ function isSafeStorageName(name: string): boolean {
   return name.length > 0 && !name.includes("/") && !name.includes("\\") && !name.includes("..")
 }
 
-/** 撤销设备配对时，中止该设备进行中的分片上传并清理尚未提交的 staging 附件。 */
+/** 撤销设备配对时，中止该设备及经其代理的手机子会话分片上传并清理尚未提交的 staging 附件。 */
 export function cleanupDeviceMobileAttachments(ctx: Context, deviceKey: string): void {
   const registry = activeUploadsByContext.get(ctx)
   if (registry) {
     for (const [uploadId, session] of [...registry.entries()]) {
-      if (session.ownerDeviceKey === deviceKey) {
+      if (matchesRevokedOwnerKey(session.ownerDeviceKey, deviceKey)) {
         registry.delete(uploadId)
         session.owner.forgetUpload(uploadId)
       }
@@ -129,16 +130,20 @@ export function cleanupDeviceMobileAttachments(ctx: Context, deviceKey: string):
   const attachments = ctx.get("attachments")
   const storage = ctx.get("storage")
   if (!attachments || !storage) return
+  const proxyPrefixPattern = `${proxiedReceiptOwnerPrefix(deviceKey)}%`
   const rows = storage.db
     .prepare(
       `SELECT id, storage_name FROM attachments
-       WHERE status = 'staging' AND owner_device_key = ?`,
+       WHERE status = 'staging' AND (owner_device_key = ? OR owner_device_key LIKE ?)`,
     )
-    .all(deviceKey) as Array<{ id: string; storage_name: string }>
+    .all(deviceKey, proxyPrefixPattern) as Array<{ id: string; storage_name: string }>
   if (rows.length === 0) return
   storage.db
-    .prepare(`DELETE FROM attachments WHERE status = 'staging' AND owner_device_key = ?`)
-    .run(deviceKey)
+    .prepare(
+      `DELETE FROM attachments
+       WHERE status = 'staging' AND (owner_device_key = ? OR owner_device_key LIKE ?)`,
+    )
+    .run(deviceKey, proxyPrefixPattern)
   const thumbsDir = join(attachments.dir, "thumbs")
   for (const row of rows) {
     if (isSafeStorageName(row.storage_name)) {

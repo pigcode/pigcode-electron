@@ -38,6 +38,7 @@ import {
 import type { Context } from "cordis"
 import type { TerminalService, TerminalSession } from "../services/terminal"
 import { requireMobileThread } from "./command-receipts"
+import { matchesRevokedOwnerKey } from "./mobile-device-access"
 import { mobileParams, MobileRequestError } from "./request-error"
 import {
   createTerminalSubscription,
@@ -68,12 +69,12 @@ function registryFor(ctx: Context): Set<MobileTerminalSession> {
   return set
 }
 
-/** 撤销某部配对设备时，立即终止该设备的全部手机终端订阅并清理定时器（不关闭任何电脑 PTY）。 */
+/** 撤销某部配对设备时，立即终止该设备及经其代理子会话的全部手机终端订阅并清理定时器（不关闭任何电脑 PTY）。 */
 export function cleanupDeviceMobileTerminals(ctx: Context, deviceKey: string): void {
   const set = sessionRegistries.get(ctx)
   if (!set) return
   for (const session of [...set]) {
-    if (session.deviceKey === deviceKey) {
+    if (matchesRevokedOwnerKey(session.deviceKey, deviceKey)) {
       session.close()
     }
   }

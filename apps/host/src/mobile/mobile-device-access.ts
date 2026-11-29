@@ -23,6 +23,17 @@ export function createDirectMobileDeviceAccess(
   }
 }
 
+export function proxiedReceiptOwnerPrefix(desktopPublicKey: string): string {
+  return `proxy:${pairedDeviceId(desktopPublicKey)}:`
+}
+
+export function matchesRevokedOwnerKey(ownerKey: string, revokedPublicKey: string): boolean {
+  return (
+    ownerKey === revokedPublicKey ||
+    ownerKey.startsWith(proxiedReceiptOwnerPrefix(revokedPublicKey))
+  )
+}
+
 export function createProxiedMobileDeviceAccess(
   devices: PairedDevices,
   opts: {
@@ -31,9 +42,8 @@ export function createProxiedMobileDeviceAccess(
     isClosed: () => boolean
   },
 ): MobileDeviceAccess {
-  const desktopId = pairedDeviceId(opts.desktopPublicKey)
   return {
-    receiptOwnerKey: `proxy:${desktopId}:${opts.mobileDeviceId}`,
+    receiptOwnerKey: `${proxiedReceiptOwnerPrefix(opts.desktopPublicKey)}${opts.mobileDeviceId}`,
     actorId: `device:${opts.mobileDeviceId}`,
     isAuthorized: () => !opts.isClosed() && Boolean(devices.find(opts.desktopPublicKey)),
     runAuthorization: () => {

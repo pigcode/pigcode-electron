@@ -28,6 +28,7 @@ import {
 } from "@pigcode/contracts"
 import type { Context } from "cordis"
 import { requireMobileThread } from "./command-receipts"
+import { matchesRevokedOwnerKey } from "./mobile-device-access"
 import { MobileRequestError } from "./request-error"
 import { requireWorkspace } from "./workbench-helpers"
 import { mapWorkspaceWriteError, normalizeWritablePath } from "./workbench-write-helpers"
@@ -80,12 +81,12 @@ function disposeWriteSession(registry: WriteRegistry, entry: WriteSessionEntry):
   entry.owner.forgetSession(entry.sessionId)
 }
 
-/** 撤销设备配对时，立即释放该设备所有进行中的分片文件写入缓冲。 */
+/** 撤销设备配对时，立即释放该设备及经其代理的子会话所有进行中的分片文件写入缓冲。 */
 export function cleanupDeviceMobileWorkbenchWrites(ctx: Context, deviceKey: string): void {
   const registry = registryByContext.get(ctx)
   if (!registry) return
   for (const entry of [...registry.sessions.values()]) {
-    if (entry.ownerDeviceKey !== deviceKey) continue
+    if (!matchesRevokedOwnerKey(entry.ownerDeviceKey, deviceKey)) continue
     disposeWriteSession(registry, entry)
   }
 }

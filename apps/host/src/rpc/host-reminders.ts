@@ -10,64 +10,101 @@ function reminderFor(event: ThreadEvent) {
   if (type === "run.completed" || type === "run.failed") {
     return {
       runId,
-      reminder: { version: 1, eventId: `result:${runId}`, threadId,
-        kind: type === "run.completed" ? "completed" : "failed" },
+      reminder: {
+        version: 1,
+        eventId: `result:${runId}`,
+        threadId,
+        kind: type === "run.completed" ? "completed" : "failed",
+      },
     } as const
   }
   if (type === "approval.requested" || type === "question.requested") {
     const requestId = (event.payload as { requestId?: unknown } | null)?.requestId
     if (typeof requestId !== "string" || !requestId) return
     return {
-      runId, requestId,
-      reminder: { version: 1, eventId: `request:${requestId}`, threadId,
-        kind: type === "approval.requested" ? "approval" : "question" },
+      runId,
+      requestId,
+      reminder: {
+        version: 1,
+        eventId: `request:${requestId}`,
+        threadId,
+        kind: type === "approval.requested" ? "approval" : "question",
+      },
     } as const
+  }
+}
+
+/**
+ * 订阅本机实时 HostReminder 并返回退订函数；仅对本机实时事件触发提醒，退订后立即清理定时器。
+ */
+export function subscribeHostReminders(
+  ctx: Context,
+  send: (reminder: HostReminder) => void,
+): () => void {
+  const recent = new Set<string>()
+  const pending = new Map<string, ReturnType<typeof setTimeout>>()
+  let active = true
+  const unsubscribe = ctx.sessions.subscribeAll((event) => {
+    if (!active) return
+    const candidate = reminderFor(event)
+    if (!candidate) return
+    const parsed = hostReminderSchema.safeParse(candidate.reminder)
+    if (!parsed.success) return
+    const reminder = parsed.data
+    if (recent.has(reminder.eventId) || pending.has(reminder.eventId)) return
+
+    const deliver = () => {
+      pending.delete(reminder.eventId)
+      if (!active) return
+      recent.add(reminder.eventId)
+      if (recent.size > recentLimit) recent.delete(recent.values().next().value!)
+      const thread = ctx.threads.get(reminder.threadId)
+      if (
+        !thread ||
+        thread.parentThreadId ||
+        thread.archivedAt ||
+        !ctx.projects.list().some((project) => project.id === thread.projectId)
+      ) {
+        return
+      }
+      const { requestId, runId } = candidate
+      const current = requestId
+        ? ctx.agents
+            .listPendingRequests(thread.id)
+            .some(
+              (request) =>
+                request.id === requestId &&
+                request.runId === runId &&
+                request.kind === reminder.kind,
+            )
+        : thread.lastRunId === runId &&
+          thread.unread &&
+          ctx.agents.getRunStatus(runId) === reminder.kind
+      if (!current) return
+      try {
+        send(reminder)
+      } catch (error) {
+        console.error("[host] reminder delivery failed", error)
+      }
+    }
+
+    if (candidate.requestId) {
+      pending.set(reminder.eventId, setTimeout(deliver, requestDelayMs).unref())
+    } else {
+      deliver()
+    }
+  })
+
+  return () => {
+    if (!active) return
+    active = false
+    unsubscribe()
+    for (const timer of pending.values()) clearTimeout(timer)
+    pending.clear()
   }
 }
 
 /** One delivery subscription per target. Only live Host events can create reminders. */
 export function attachHostReminders(ctx: Context, send: (reminder: HostReminder) => void): void {
-  ctx.effect(() => {
-    const recent = new Set<string>()
-    const pending = new Map<string, ReturnType<typeof setTimeout>>()
-    const unsubscribe = ctx.sessions.subscribeAll((event) => {
-      const candidate = reminderFor(event)
-      if (!candidate) return
-      const parsed = hostReminderSchema.safeParse(candidate.reminder)
-      if (!parsed.success) return
-      const reminder = parsed.data
-      if (recent.has(reminder.eventId) || pending.has(reminder.eventId)) return
-
-      const deliver = () => {
-        pending.delete(reminder.eventId)
-        recent.add(reminder.eventId)
-        if (recent.size > recentLimit) recent.delete(recent.values().next().value!)
-        const thread = ctx.threads.get(reminder.threadId)
-        if (!thread || thread.parentThreadId || thread.archivedAt ||
-            !ctx.projects.list().some((project) => project.id === thread.projectId)) return
-        const { requestId, runId } = candidate
-        const current = requestId
-          ? ctx.agents.listPendingRequests(thread.id).some((request) =>
-              request.id === requestId && request.runId === runId && request.kind === reminder.kind)
-          : thread.lastRunId === runId && thread.unread && ctx.agents.getRunStatus(runId) === reminder.kind
-        if (!current) return
-        try {
-          send(reminder)
-        } catch (error) {
-          console.error("[host] reminder delivery failed", error)
-        }
-      }
-
-      if (candidate.requestId) {
-        pending.set(reminder.eventId, setTimeout(deliver, requestDelayMs).unref())
-      } else {
-        deliver()
-      }
-    })
-    return () => {
-      unsubscribe()
-      for (const timer of pending.values()) clearTimeout(timer)
-      pending.clear()
-    }
-  })
+  ctx.effect(() => subscribeHostReminders(ctx, send))
 }

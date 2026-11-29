@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from "node:crypto"
 import {
+  DESKTOP_MOBILE_PROXY_FEATURE,
   DESKTOP_RPC_MAX_BYTES,
   desktopHelloSchema,
   desktopPlatformSchema,
@@ -14,8 +15,10 @@ import {
 } from "@pigcode/contracts"
 import type { HostTransport } from "@pigcode/client-runtime/transport"
 import type { Context } from "cordis"
+import { subscribeHostReminders } from "../rpc/host-reminders"
 import type { ThreadFeed } from "../rpc/thread-feed"
 import type { RelaySettings } from "../services/relay-settings"
+import { DesktopMobileProxyHost } from "./desktop-mobile-proxy"
 import { FrameAssembler, MOBILE_MAX_MESSAGE_BYTES, mobileFrames } from "./mobile-frames"
 import { acceptNoise, type NoiseKeyPair, type NoiseSession } from "./noise"
 import { deviceRoleOf, type PairedDevices } from "./paired-devices"
@@ -228,8 +231,13 @@ export function negotiatePeer(
     host.devices.save(peer.device)
 
     let receiver: ((msg: unknown) => void) | undefined
-    peer.rpc = host.serveDesktopRpc({
-      send: (out) => sendPeerMessage(peer, out),
+    let closed = false
+    const sendToPeer = (out: unknown) => {
+      if (closed) return
+      sendPeerMessage(peer, out)
+    }
+    const desktopRpc = host.serveDesktopRpc({
+      send: sendToPeer,
       onMessage(listener) {
         receiver = listener
         return () => {
@@ -240,12 +248,34 @@ export function negotiatePeer(
         receiver = undefined
       },
     })
-    if (receiver) {
-      const forward = receiver
-      peer.rpc = {
-        receive: forward,
-        close: peer.rpc.close,
+    const proxyHost = new DesktopMobileProxyHost({
+      ctx: host.ctx,
+      feed: host.feed,
+      devices: host.devices,
+      computerKey: identity.publicKey,
+      computerName: host.computerName,
+      desktopPublicKey: device.publicKey,
+      send: sendToPeer,
+    })
+    const stopReminders = subscribeHostReminders(host.ctx, (reminder) => {
+      if (!closed && host.devices.find(device.publicKey)) {
+        sendToPeer({ type: "desktop.reminder", reminder })
       }
+    })
+    peer.rpc = {
+      receive(msg) {
+        if (closed) return
+        if (proxyHost.handleMessage(msg)) return
+        if (receiver) receiver(msg)
+        else desktopRpc.receive(msg)
+      },
+      close() {
+        if (closed) return
+        closed = true
+        stopReminders()
+        proxyHost.closeAll()
+        desktopRpc.close()
+      },
     }
     peer.phase = "ready"
     clearTimeout(peer.timer)
@@ -255,6 +285,7 @@ export function negotiatePeer(
       hostKey: identity.publicKey.toString("base64url"),
       hostName,
       runtime: process.versions.electron ? "desktop" : "headless",
+      features: [DESKTOP_MOBILE_PROXY_FEATURE],
       ...(lanAddresses.length > 0 ? { lanAddresses } : {}),
     })
     return

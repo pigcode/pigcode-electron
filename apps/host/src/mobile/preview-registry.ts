@@ -1,5 +1,6 @@
 /** 手机端本机预览隧道的在途请求与流式响应注册表，负责配额校验、空闲过期及设备撤销清理。 */
 import type { Context } from "cordis"
+import { matchesRevokedOwnerKey } from "./mobile-device-access"
 import { MobileRequestError } from "./request-error"
 
 export interface PreviewOwner {
@@ -93,13 +94,13 @@ export function assertDeviceStreamQuota(
   }
 }
 
-/** 撤销设备配对时，立即中止该设备所有在途预览请求并清空该设备全部预览响应流。 */
+/** 撤销设备配对时，立即中止该设备及经其代理的子会话在途预览请求并清空全部预览响应流。 */
 export function cleanupDeviceMobilePreviews(ctx: Context, deviceKey: string): void {
   const registry = registryByContext.get(ctx)
   if (!registry) return
 
   for (const active of [...registry.inFlight]) {
-    if (active.ownerDeviceKey !== deviceKey) continue
+    if (!matchesRevokedOwnerKey(active.ownerDeviceKey, deviceKey)) continue
     active.abortedByLifecycle = true
     registry.inFlight.delete(active)
     active.owner.forgetInFlight(active)
@@ -107,7 +108,7 @@ export function cleanupDeviceMobilePreviews(ctx: Context, deviceKey: string): vo
   }
 
   for (const entry of [...registry.streams.values()]) {
-    if (entry.ownerDeviceKey !== deviceKey) continue
+    if (!matchesRevokedOwnerKey(entry.ownerDeviceKey, deviceKey)) continue
     disposeStreamEntry(registry, entry)
   }
 }
