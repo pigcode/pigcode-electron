@@ -166,8 +166,8 @@
   padding-inline: var(--space-6);
 }
 
-/* 按下：按钮、图标按钮和胶囊都缩小一点（Cursor 的 press.stylex.ts，:active 时 scale(--ui-press-scale)） */
-:is(.btn, .icon-btn, .pill, .chip-btn, .seg-pills > .seg-item):active:not(
+/* 按下：常规按钮与图标按钮缩小一点，行内下拉选择器（.chip-btn）保持静止不缩放 */
+:is(.btn, .icon-btn, .pill, .seg-pills > .seg-item):active:not(
     :disabled,
     [data-disabled],
     [aria-disabled="true"]

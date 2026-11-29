@@ -66,6 +66,11 @@
 .host-picker-icon {
   flex: none;
   color: var(--muted);
+  transition: color var(--t-fast) var(--ease);
+}
+.host-picker-chip:hover .host-picker-icon,
+.host-picker-chip[aria-expanded="true"] .host-picker-icon {
+  color: var(--fg-2);
 }
 .host-picker-field {
   gap: var(--space-3);

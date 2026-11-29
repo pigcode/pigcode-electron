@@ -221,10 +221,10 @@
   background: var(--warn-soft);
   color: var(--warn-text);
 }
-/* 模型：文字按钮，悬停才有底色 */
+/* 模型：纯净行内下拉触发器，无按钮底框与缩放，悬停/展开仅提亮墨色 */
 .composer .chip-btn.model-chip {
   height: var(--control-sm);
-  border-radius: var(--r-full);
+  padding: 0 var(--space-2);
   color: var(--fg-2);
 }
 
@@ -278,11 +278,19 @@
 }
 .model-name {
   min-width: 0;
-  color: var(--fg);
+  color: var(--fg-2);
 }
 .model-depth {
   flex: none;
   color: var(--muted);
+}
+.model-chip:hover .model-name,
+.model-chip[aria-expanded="true"] .model-name {
+  color: var(--fg);
+}
+.model-chip:hover .model-depth,
+.model-chip[aria-expanded="true"] .model-depth {
+  color: var(--fg-2);
 }
 
 @media (max-width: 720px) {

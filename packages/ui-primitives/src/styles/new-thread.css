@@ -86,15 +86,16 @@
 }
 .composer-frame-bar .chip-btn.draft-project:hover,
 .composer-frame-bar .chip-btn.draft-project[aria-expanded="true"] {
-  background: var(--active);
   color: var(--fg);
 }
 .composer-frame-bar .chip-btn.draft-project[data-static] {
   cursor: default;
 }
 .composer-frame-bar .chip-btn.draft-project[data-static]:hover {
-  background: none;
   color: var(--fg-2);
+}
+.composer-frame-bar .chip-btn.draft-project[data-static]:hover > .ic:first-child {
+  color: var(--muted);
 }
 .menu-popup.draft-project-menu {
   width: 300px;
