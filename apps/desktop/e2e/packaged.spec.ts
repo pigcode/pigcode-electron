@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url"
 import { _electron as electron, expect, test, type ElectronApplication } from "@playwright/test"
 import {
   addProject,
+  backFromSettings,
   installPlugin,
   launchEnv,
   openInstallDialog,
@@ -254,8 +255,8 @@ test("the packaged app still chats, installs a plugin and runs a terminal", asyn
       .poll(async () => !(await dialog.isVisible().catch(() => false)), { timeout: 20_000 })
       .toBe(true)
 
-    // 终端：node-pty 在安装包里能加载。插件页和聊天并列，沿历史后退回到刚才的会话。
-    await page.getByRole("button", { name: "后退" }).click()
+    // 终端：node-pty 在安装包里能加载。从「设置 → 插件」返回应用回到刚才的会话。
+    await backFromSettings(page)
     await page.locator(".panel-top").getByRole("button", { name: "显示或隐藏右侧面板" }).click()
     await page.getByLabel("打开一个面板").getByRole("button", { name: /终端/ }).click()
     await expect(page.locator(".xterm")).toBeVisible()
