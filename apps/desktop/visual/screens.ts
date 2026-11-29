@@ -76,6 +76,10 @@ export async function launch(
   locale: Locale = "zh-CN",
 ): Promise<{ app: ElectronApplication; page: Page }> {
   const work = mkdtempSync(join(tmpdir(), "pigcode-visual-"))
+  const profileDir = join(work, "profile")
+  mkdirSync(profileDir, { recursive: true })
+  // 固定本地主机名，避免不同机器或 GitHub Actions runner 的随机 hostname 导致视觉基线失配。
+  writeFileSync(join(profileDir, "settings.json"), JSON.stringify({ "host.name": "demo-host" }))
   const env = Object.fromEntries(
     Object.entries(process.env).filter(
       (entry): entry is [string, string] => entry[1] !== undefined,
@@ -86,7 +90,7 @@ export async function launch(
       args: [`--user-data-dir=${join(work, "user-data")}`, "."],
       env: {
         ...env,
-        PIGCODE_PROFILE_DIR: join(work, "profile"),
+        PIGCODE_PROFILE_DIR: profileDir,
         PIGCODE_AGENT: "fake",
         PIGCODE_QUIT_CONFIRM: "0",
         PIGCODE_FAKE_STEP_MS: "40",
