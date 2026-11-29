@@ -1,41 +1,63 @@
-/** Git worktree 生命周期：创建、切换、移除，并为线程提供活动路径。 */
+/** 主机上的项目 worktree 与会话使用的工作目录。 */
 import type { Context } from "cordis"
-import type { WorktreeStart } from "@pigcode/contracts"
-import { execFile } from "node:child_process"
-import { randomUUID } from "node:crypto"
-import { access, mkdtemp, realpath, rm } from "node:fs/promises"
-import { basename, dirname, join, relative, resolve, sep } from "node:path"
-import { promisify } from "node:util"
-import type { PigcodeDatabase } from "../storage/database"
-import { copyWorktreeIncludes } from "./worktree-includes"
+import type { ProjectWorktree, WorktreeStart } from "@pigcode/contracts"
+import { createHash, randomUUID } from "node:crypto"
+import { join, resolve } from "node:path"
+import {
+  checkoutExists,
+  gitWorktrees,
+  prepareCheckout,
+  repositoryLocation,
+  runWorktreeGit,
+} from "./worktree-git"
 
-const exec = promisify(execFile)
-
-/** 子进程输出上限；worktree 命令输出很小，统一设置避免意外缓冲。 */
-const MAX_BUFFER = 8 * 1024 * 1024
-
-/** 一条 worktree 记录；branch 为空表示创建时未记录分支。 */
 export interface Worktree {
   id: string
   path: string
   branch: string | null
 }
 
-/** 线程的 worktree 列表与当前活动的那个。 */
 export interface WorktreeList {
   worktrees: Worktree[]
   activePath: string | null
+  canRemoveActive?: false
 }
 
-/** worktree 服务入口。 */
+interface WorktreeRow extends Worktree {
+  cwd: string | null
+  external: number
+}
+
+interface Checkout extends ProjectWorktree {
+  cwd: string
+}
+
+interface PreparedWorktree {
+  persist(threadId?: string): Worktree
+  rollback(): Promise<void>
+}
+
 export interface WorktreesService {
-  /** 线程创建过、目录还在的 worktree；重开应用后界面据此恢复选择。 */
   list(threadId: string): Promise<WorktreeList>
   create(threadId: string): Promise<Worktree>
   prepare(projectId: string, threadId: string, start: WorktreeStart): Promise<PreparedWorktree>
+  prepareExisting(projectId: string, worktreeId: string): Promise<(threadId: string) => void>
   switch(threadId: string, path: string): Promise<Worktree>
+  useProjectDirectory(threadId: string): void
   remove(threadId: string): Promise<void>
   activePath(threadId: string): string | null
+  listProject(projectId: string): Promise<ProjectWorktree[]>
+  createProject(
+    projectId: string,
+    start: WorktreeStart,
+    requireAccess?: () => void,
+  ): Promise<ProjectWorktree>
+  removeProjectWorktree(
+    projectId: string,
+    worktreeId: string,
+    requireAccess?: () => void,
+  ): Promise<void>
+  isRemoving(path: string): boolean
 }
 
 declare module "cordis" {
@@ -44,292 +66,368 @@ declare module "cordis" {
   }
 }
 
-/** worktrees 插件依赖的服务。 */
 export const inject = ["projects", "threads", "storage"]
 
-/** worktrees 插件函数，携带 Cordis 需要的 inject 元数据。 */
 export interface WorktreesPlugin {
   (ctx: Context): void
   inject: string[]
 }
 
-/** worktrees 表的一行。 */
-interface WorktreeRow extends Worktree {
-  cwd: string | null
-}
-
-/** Git 已创建目录，调用方可以和新会话一起登记，或者在写入失败时清理。 */
-interface PreparedWorktree {
-  persist(): Worktree
-  rollback(): Promise<void>
-}
-
-/** 注册 worktree 服务；路径始终由项目根推导，不接受调用方传入的目标目录。 */
 export const apply: WorktreesPlugin = (ctx) => {
+  const db = ctx.storage.db
   const creating = new Map<string, Promise<Worktree>>()
+  const preparing = new Set<string>()
+  const removing = new Set<string>()
+
+  function bindingCount(path: string, exceptThread?: string): number {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM threads t JOIN worktrees w ON w.id = t.worktree_id
+       WHERE w.path = ? AND t.id <> ?`,
+      )
+      .get(path, exceptThread ?? "") as { count: number }
+    return row.count
+  }
+
+  async function catalog(projectId: string): Promise<Checkout[]> {
+    const { root, subdir } = await repositoryLocation(scopeCwd(ctx, { projectId }))
+    const checkouts = await gitWorktrees(root)
+    const rows = db
+      .prepare(
+        `SELECT id, path, branch, external, cwd FROM worktrees
+       WHERE project_id = ? AND status <> 'deleted'`,
+      )
+      .all(projectId) as WorktreeRow[]
+    const saved = new Map(rows.map((row) => [resolve(row.path), row]))
+    return checkouts.flatMap(({ path, branch }) => {
+      const cwd = join(path, subdir)
+      if (
+        path === resolve(root) ||
+        preparing.has(path) ||
+        removing.has(path) ||
+        !checkoutExists(path, cwd)
+      )
+        return []
+      const row = saved.get(path)
+      const id =
+        row?.id ??
+        `wt_external_${createHash("sha256").update(projectId).update("\0").update(path).digest("hex")}`
+      return [
+        {
+          id,
+          path,
+          cwd,
+          branch,
+          external: !row || !!row.external,
+          threadCount: bindingCount(path),
+        },
+      ]
+    })
+  }
+
+  async function prepare(projectId: string, fallbackName: string, start?: WorktreeStart) {
+    const { root, subdir } = await repositoryLocation(scopeCwd(ctx, { projectId }))
+    const id = `wt_${randomUUID()}`
+    const branch = start?.branch ?? fallbackName
+    let reservedPath: string | undefined
+    const releasePath = () => {
+      if (reservedPath) preparing.delete(reservedPath)
+    }
+    const { path, cwd, rollback } = await prepareCheckout(root, subdir, branch, start, (path) => {
+      reservedPath = resolve(path)
+      preparing.add(reservedPath)
+    }).catch((error: unknown) => {
+      releasePath()
+      throw error
+    })
+    return {
+      persist(threadId?: string): Worktree {
+        scopeCwd(ctx, { projectId })
+        db.prepare(
+          `INSERT INTO worktrees (id, project_id, thread_id, path, branch, cwd, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`,
+        ).run(id, projectId, threadId ?? null, path, branch, cwd, new Date().toISOString())
+        if (threadId) bind(ctx, threadId, id)
+        releasePath()
+        return { id, path, branch }
+      },
+      rollback: () => rollback().finally(releasePath),
+    }
+  }
+
+  function assertThreadCanChange(threadId: string) {
+    const thread = ctx.threads.get(threadId)
+    if (!thread) throw new Error(`thread not found: ${threadId}`)
+    if (thread.parentThreadId) throw new Error("A sub-agent uses its parent thread's workspace")
+    if (
+      db
+        .prepare(
+          `SELECT 1 FROM runs r JOIN threads t ON t.id = r.thread_id
+       WHERE (t.id = ? OR t.parent_thread_id = ?)
+       AND r.status IN ('queued', 'running', 'waiting-approval', 'waiting-input') LIMIT 1`,
+        )
+        .get(threadId, threadId)
+    )
+      throw new Error("Wait for the active run to finish before changing worktrees")
+    const active = activeRow(ctx, threadId)
+    if (active && removing.has(resolve(active.path)))
+      throw new Error("The worktree is being removed")
+    return { thread, active }
+  }
+
+  async function createForThread(threadId: string): Promise<Worktree> {
+    const { thread, active } = assertThreadCanChange(threadId)
+    if (active) {
+      requireCheckout(ctx, active)
+      return toWorktree(active)
+    }
+    const previous = db
+      .prepare(
+        `SELECT branch FROM worktrees WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(threadId) as { branch: string | null } | undefined
+    const prepared = await prepare(
+      thread.projectId,
+      previous?.branch ?? `pigcode/${threadId.slice(-8)}`,
+    )
+    let worktree: Worktree
+    try {
+      // 等 Git 准备期间，这个会话也可能已接到新的 run。
+      assertThreadCanChange(threadId)
+      worktree = db.transaction(() => prepared.persist(threadId))()
+    } catch (error) {
+      await prepared.rollback()
+      throw error
+    }
+    closeThreadTerminals(ctx, threadId)
+    return worktree
+  }
+
+  async function removeCheckout(
+    projectId: string,
+    row: WorktreeRow,
+    threadId?: string,
+    requireAccess?: () => void,
+  ) {
+    requireAccess?.()
+    if (row.external) throw new Error("Remove external worktrees with Git")
+    const path = resolve(row.path)
+    if (removing.has(path)) throw new Error("The worktree is being removed")
+    if (bindingCount(path, threadId) > 0) throw new Error("The worktree is still used by a session")
+    removing.add(path)
+    try {
+      const { root } = await repositoryLocation(scopeCwd(ctx, { projectId }))
+      // 只清理这一条 Git 记录，保留分支。Git 会拒绝删除有未提交改动的目录。
+      if ((await gitWorktrees(root)).some((checkout) => checkout.path === path)) {
+        if (checkoutExists(path)) {
+          // Git 的普通移除也会删除忽略文件，例如本机配置和 .worktreeinclude 复制的文件。
+          const ignored = await runWorktreeGit(path, [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+          ])
+          if (ignored) throw new Error("Move or remove ignored files before removing this worktree")
+        }
+        requireAccess?.()
+        await runWorktreeGit(root, ["worktree", "remove", "--", path])
+      } else requireAccess?.()
+      db.transaction(() => {
+        if (threadId) bind(ctx, threadId, null)
+        db.prepare(`UPDATE worktrees SET status = 'deleted', removed_at = ? WHERE id = ?`).run(
+          new Date().toISOString(),
+          row.id,
+        )
+      })()
+      if (threadId) closeThreadTerminals(ctx, threadId)
+    } finally {
+      removing.delete(path)
+    }
+  }
+
   const service: WorktreesService = {
     async list(threadId) {
-      const rows = ctx.storage.db
+      const active = effectiveRow(ctx, threadId)
+      const rows = db
         .prepare(
-          `SELECT id, path, branch, cwd FROM worktrees WHERE thread_id = ? ORDER BY created_at, rowid`,
+          `SELECT id, path, branch, external, cwd FROM worktrees
+         WHERE (thread_id = ? OR id = ?) AND status <> 'deleted' ORDER BY created_at, rowid`,
         )
-        .all(threadId) as WorktreeRow[]
-      const existing: Worktree[] = []
-      for (const row of rows) {
-        if (await pathExists(row.path)) existing.push(toWorktree(row))
+        .all(threadId, active?.id ?? null) as WorktreeRow[]
+      return {
+        worktrees: rows
+          .filter((row) => checkoutExists(row.path, row.cwd ?? row.path))
+          .map(toWorktree),
+        activePath: active?.path ?? null,
+        ...(active && (active.external || bindingCount(active.path, threadId) > 0)
+          ? { canRemoveActive: false as const }
+          : {}),
       }
-      return { worktrees: existing, activePath: activeRow(ctx.storage.db, threadId)?.path ?? null }
     },
     create(threadId) {
       const pending = creating.get(threadId)
       if (pending) return pending
-      const creation = createForThread(ctx, threadId).finally(() => {
-        creating.delete(threadId)
-      })
+      const creation = createForThread(threadId).finally(() => creating.delete(threadId))
       creating.set(threadId, creation)
       return creation
     },
-    prepare: (projectId, threadId, start) => prepareWorktree(ctx, projectId, threadId, start),
+    prepare: (projectId, threadId, start) =>
+      prepare(projectId, `pigcode/${threadId.slice(-8)}`, start),
+    async prepareExisting(projectId, worktreeId) {
+      const checkout = (await catalog(projectId)).find((item) => item.id === worktreeId)
+      if (!checkout) throw new Error(`worktree not found: ${worktreeId}`)
+      return (threadId) => {
+        requireCheckout(ctx, checkout)
+        if (checkout.external) {
+          db.prepare(
+            `INSERT INTO worktrees (id, project_id, path, branch, cwd, status, external, created_at)
+             VALUES (?, ?, ?, ?, ?, 'active', 1, ?) ON CONFLICT(id) DO NOTHING`,
+          ).run(
+            checkout.id,
+            projectId,
+            checkout.path,
+            checkout.branch,
+            checkout.cwd,
+            new Date().toISOString(),
+          )
+        }
+        const row = db
+          .prepare(`SELECT id FROM worktrees WHERE id = ? AND status <> 'deleted'`)
+          .get(worktreeId)
+        if (!row) throw new Error(`worktree not found: ${worktreeId}`)
+        bind(ctx, threadId, worktreeId)
+      }
+    },
     async switch(threadId, path) {
-      const rows = ctx.storage.db
-        .prepare(`SELECT id, path, branch, cwd FROM worktrees WHERE thread_id = ?`)
-        .all(threadId) as WorktreeRow[]
+      if (creating.has(threadId)) throw new Error("A worktree is being created")
+      const { thread, active } = assertThreadCanChange(threadId)
+      const rows = db
+        .prepare(
+          `SELECT id, path, branch, external, cwd FROM worktrees
+         WHERE project_id = ? AND status <> 'deleted'`,
+        )
+        .all(thread.projectId) as WorktreeRow[]
       const target = rows.find((row) => resolve(row.path) === resolve(path))
       if (!target) throw new Error(`worktree not found: ${path}`)
-
-      // 同一线程只保留一个活动 worktree；目标行允许从 removed 重新激活。
-      const now = new Date().toISOString()
-      ctx.storage.db
-        .prepare(
-          `UPDATE worktrees SET status = 'removed', removed_at = ?
-           WHERE thread_id = ? AND id <> ? AND status = 'active'`,
-        )
-        .run(now, threadId, target.id)
-      ctx.storage.db
-        .prepare(`UPDATE worktrees SET status = 'active', removed_at = NULL WHERE id = ?`)
-        .run(target.id)
+      requireCheckout(ctx, target)
+      if (target.id !== active?.id) {
+        bind(ctx, threadId, target.id)
+        closeThreadTerminals(ctx, threadId)
+      }
       return toWorktree(target)
     },
+    useProjectDirectory(threadId) {
+      if (creating.has(threadId)) throw new Error("A worktree is being created")
+      const { active } = assertThreadCanChange(threadId)
+      if (!active) return
+      bind(ctx, threadId, null)
+      closeThreadTerminals(ctx, threadId)
+    },
     async remove(threadId) {
-      const active = activeRow(ctx.storage.db, threadId)
+      if (creating.has(threadId)) throw new Error("A worktree is being created")
+      const { thread, active } = assertThreadCanChange(threadId)
       if (!active) throw new Error(`worktree not found: ${threadId}`)
-      const thread = ctx.threads.get(threadId)
-      if (!thread) throw new Error(`thread not found: ${threadId}`)
-      const project = ctx.projects.get(thread.projectId)
-      if (!project) throw new Error(`project not found: ${thread.projectId}`)
-
-      if (await pathExists(active.path)) {
-        await runGit(project.rootPath, ["worktree", "remove", "--force", active.path])
-      } else {
-        // 目录已被外部删除时只清理 git 的 worktree 元数据。
-        await runGit(project.rootPath, ["worktree", "prune"])
+      await removeCheckout(thread.projectId, active, threadId)
+    },
+    activePath: (threadId) => effectiveRow(ctx, threadId)?.path ?? null,
+    async listProject(projectId) {
+      return (await catalog(projectId)).map(({ id, path, branch, external, threadCount }) => ({
+        id,
+        path,
+        branch,
+        external,
+        threadCount,
+      }))
+    },
+    async createProject(projectId, start, requireAccess) {
+      requireAccess?.()
+      const prepared = await prepare(projectId, `pigcode/${randomUUID().slice(-8)}`, start)
+      try {
+        requireAccess?.()
+        return { ...prepared.persist(), external: false, threadCount: 0 }
+      } catch (error) {
+        await prepared.rollback()
+        throw error
       }
-      markRemoved(ctx.storage.db, active.id)
     },
-    activePath(threadId) {
-      return activeRow(ctx.storage.db, threadId)?.path ?? null
+    async removeProjectWorktree(projectId, worktreeId, requireAccess) {
+      const row = db
+        .prepare(
+          `SELECT id, path, branch, external, cwd FROM worktrees
+         WHERE id = ? AND project_id = ? AND status <> 'deleted'`,
+        )
+        .get(worktreeId, projectId) as WorktreeRow | undefined
+      if (!row) throw new Error(`worktree not found: ${worktreeId}`)
+      await removeCheckout(projectId, row, undefined, requireAccess)
     },
+    isRemoving: (path) => removing.has(resolve(path)),
   }
   ctx.provide("worktrees", service)
 }
 
 apply.inject = inject
 
-function activeWorktreeCwd(db: PigcodeDatabase, threadId: string): string | null {
-  const row = activeRow(db, threadId)
-  return row?.cwd ?? row?.path ?? null
-}
-
-/**
- * 文件、Git 状态、Diff 与 PR 看的是哪个目录：会话 id（会话的工作目录），或者新会话草稿的项目
- * （还没有会话，看项目根目录）。
- */
+/** 文件、Git、终端与 Agent 都使用同一份会话工作目录。 */
 export type WorkspaceScope = string | { projectId: string }
 
-/** 解析 WorkspaceScope 的目录；草稿只会落在侧栏里的项目上，已经移除的项目报错。 */
-export function scopeCwd(
-  ctx: Pick<Context, "threads" | "projects" | "storage">,
-  scope: WorkspaceScope,
-): string {
+export function scopeCwd(ctx: Context, scope: WorkspaceScope): string {
   if (typeof scope === "string") return threadCwd(ctx, scope)
   const project = ctx.projects.list().find((item) => item.id === scope.projectId)
   if (!project) throw new Error(`project not found: ${scope.projectId}`)
   return project.rootPath
 }
 
-/**
- * 线程的工作目录：自己的活动 worktree > 主会话的活动 worktree（子代理与主会话共用目录）> 项目根目录。
- * agent、终端、文件树、Git 与 PR 都用它，保证它们看到的是同一个目录。
- */
-export function threadCwd(
-  ctx: Pick<Context, "threads" | "projects" | "storage">,
-  threadId: string,
-): string {
+export function threadCwd(ctx: Context, threadId: string): string {
   const thread = ctx.threads.get(threadId)
   if (!thread) throw new Error(`thread not found: ${threadId}`)
-  const own = activeWorktreeCwd(ctx.storage.db, threadId)
-  if (own) return own
-  const parent = thread.parentThreadId
-    ? activeWorktreeCwd(ctx.storage.db, thread.parentThreadId)
-    : null
-  if (parent) return parent
+  const checkout = effectiveRow(ctx, threadId)
+  if (checkout) return requireCheckout(ctx, checkout)
   const project = ctx.projects.get(thread.projectId)
   if (!project) throw new Error(`project not found: ${thread.projectId}`)
   return project.rootPath
 }
 
-async function createForThread(ctx: Context, threadId: string): Promise<Worktree> {
-  const thread = ctx.threads.get(threadId)
-  if (!thread) throw new Error(`thread not found: ${threadId}`)
-  const db = ctx.storage.db
-  const existing = activeRow(db, threadId)
-  if (existing && (await pathExists(existing.path))) return toWorktree(existing)
-  const prepared = await prepareWorktree(ctx, thread.projectId, threadId)
-  try {
-    return db.transaction(() => {
-      if (existing) markRemoved(db, existing.id)
-      return prepared.persist()
-    })()
-  } catch (error) {
-    await prepared.rollback()
-    throw error
-  }
+function bind(ctx: Context, threadId: string, worktreeId: string | null) {
+  ctx.storage.db
+    .prepare(`UPDATE threads SET worktree_id = ? WHERE id = ?`)
+    .run(worktreeId, threadId)
 }
 
-async function prepareWorktree(
-  ctx: Context,
-  projectId: string,
-  threadId: string,
-  start?: WorktreeStart,
-): Promise<PreparedWorktree> {
-  const project = ctx.projects.get(projectId)
-  if (!project) throw new Error(`project not found: ${projectId}`)
-  const projectPath = await realpath(project.rootPath)
-  const checkoutRoot = await runGit(projectPath, ["rev-parse", "--show-toplevel"])
-  const root = checkoutRoot.replace(/\r?\n$/, "")
-  const subdir = relative(root, projectPath)
-  const branch = `pigcode/${threadId.slice(-8)}`
-  const branchRef = `refs/heads/${branch}`
-  // 已有会话重新创建时复用原分支，保留上次 worktree 上的提交。
-  const reuse = !start && (await refExists(root, branchRef))
-  const base = reuse ? branchRef : (start?.baseRef ?? "HEAD")
-  if (start?.baseRef) await runGit(root, ["check-ref-format", base])
-  const commit = (
-    await runGit(root, ["rev-parse", "--verify", "--end-of-options", `${base}^{commit}`])
-  ).trim()
-  if (subdir) {
-    const object = `${commit}:${subdir.split(sep).join("/")}`
-    const kind = await runGit(root, ["cat-file", "-t", object]).catch(() => "")
-    if (kind.trim() !== "tree")
-      throw new Error(`Project directory is missing in ${base}: ${subdir}`)
-  }
-
-  const path = await mkdtemp(join(dirname(root), `${basename(root)}-pigcode-`))
-  const worktree = { id: `wt_${randomUUID()}`, path, branch }
-  // 用 compare-and-swap 创建分支，回滚时只删除这次创建、且没有被移动过的分支。
-  let createdBranch = false
-  async function rollback() {
-    try {
-      await runGit(root, ["worktree", "remove", "--force", "--", path])
-    } catch {
-      // Git 还没登记目录时，只需要清理 mkdtemp 分配的空目录。
-      await rm(path, { recursive: true, force: true })
-    }
-    if (createdBranch) await runGit(root, ["update-ref", "-d", branchRef, commit])
-  }
-  try {
-    if (!reuse) {
-      await runGit(root, ["update-ref", branchRef, commit, "0".repeat(commit.length)])
-      createdBranch = true
-    }
-    await runGit(root, ["worktree", "add", "--", path, branch])
-    if (start) await copyWorktreeIncludes(root, path, (args) => runGit(root, args))
-  } catch (error) {
-    await rollback()
-    throw error
-  }
-  return {
-    persist() {
-      ctx.storage.db
-        .prepare(
-          `INSERT INTO worktrees
-           (id, project_id, thread_id, path, branch, cwd, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`,
-        )
-        .run(
-          worktree.id,
-          projectId,
-          threadId,
-          path,
-          branch,
-          join(path, subdir),
-          new Date().toISOString(),
-        )
-      return worktree
-    },
-    rollback,
-  }
-}
-
-/** 查询线程最新一条 active 行。 */
-function activeRow(db: PigcodeDatabase, threadId: string): WorktreeRow | undefined {
-  return db
+function activeRow(ctx: Context, threadId: string): WorktreeRow | undefined {
+  return ctx.storage.db
     .prepare(
-      `SELECT id, path, branch, cwd FROM worktrees
-       WHERE thread_id = ? AND status = 'active'
-       ORDER BY created_at DESC, rowid DESC
-       LIMIT 1`,
+      `SELECT w.id, w.path, w.branch, w.external, w.cwd FROM worktrees w
+     JOIN threads t ON t.worktree_id = w.id WHERE t.id = ?`,
     )
     .get(threadId) as WorktreeRow | undefined
 }
 
-/** 把记录标记为已移除；保留行供历史查询。 */
-function markRemoved(db: PigcodeDatabase, id: string): void {
-  db.prepare(`UPDATE worktrees SET status = 'removed', removed_at = ? WHERE id = ?`).run(
-    new Date().toISOString(),
-    id,
-  )
+function effectiveRow(ctx: Context, threadId: string): WorktreeRow | undefined {
+  const parent = ctx.threads.get(threadId)?.parentThreadId
+  return activeRow(ctx, threadId) ?? (parent ? activeRow(ctx, parent) : undefined)
 }
 
-/** 把数据库行映射为对外的 worktree 对象。 */
-function toWorktree(row: WorktreeRow): Worktree {
-  return { id: row.id, path: row.path, branch: row.branch }
+function requireCheckout(
+  ctx: Context,
+  { path, cwd }: { path: string; cwd: string | null },
+): string {
+  if (ctx.get("worktrees")?.isRemoving(path)) throw new Error("The worktree is being removed")
+  const directory = cwd ?? path
+  if (!checkoutExists(path, directory))
+    throw new Error(`Worktree directory is missing: ${directory}`)
+  return directory
 }
 
-/** 判断本地分支是否已存在；不存在或 git 报错都按不存在处理。 */
-async function refExists(cwd: string, ref: string): Promise<boolean> {
-  try {
-    await runGit(cwd, ["rev-parse", "--verify", "--quiet", ref])
-    return true
-  } catch {
-    return false
+function closeThreadTerminals(ctx: Context, threadId: string): void {
+  const terminal = ctx.get("terminal")
+  terminal?.closeThread(threadId)
+  if (terminal) {
+    for (const child of ctx.threads.children(threadId)) terminal.closeThread(child.id)
   }
 }
 
-/** 判断路径是否存在；用于识别被外部删除的 worktree 目录。 */
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await access(path)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/** 运行 git；所有命令都通过 execFile 直接执行，不经过 shell。 */
-async function runGit(cwd: string, args: string[]): Promise<string> {
-  try {
-    const { stdout } = await exec("git", args, { cwd, maxBuffer: MAX_BUFFER })
-    return stdout
-  } catch (error) {
-    const stderr = errorField(error, "stderr")
-    const text = typeof stderr === "string" ? stderr.trim() : ""
-    throw new Error(text.length > 0 ? text : `git command failed in ${cwd}`)
-  }
-}
-
-/** 读取错误对象字段，避免使用 any。 */
-function errorField(error: unknown, key: "stderr"): unknown {
-  if (typeof error !== "object" || error === null || !(key in error)) return undefined
-  return (error as Record<string, unknown>)[key]
+function toWorktree({ id, path, branch }: WorktreeRow): Worktree {
+  return { id, path, branch }
 }

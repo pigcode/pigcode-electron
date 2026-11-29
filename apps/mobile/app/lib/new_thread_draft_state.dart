@@ -10,12 +10,16 @@ import 'attachments/draft_attachment.dart';
 import 'attachments/image_compressor.dart';
 import 'composer/composer_catalog.dart';
 import 'local_drafts.dart';
+import 'manage/manage_utils.dart';
 import 'mobile_secure_storage.dart';
 
 class NewThreadForm {
   const NewThreadForm({
     this.text = '',
     this.projectId,
+    this.preferredProjectName,
+    this.worktree,
+    this.worktreeId,
     this.instanceId,
     this.modelId,
     this.instanceLabel,
@@ -27,6 +31,9 @@ class NewThreadForm {
 
   final String text;
   final String? projectId;
+  final String? preferredProjectName;
+  final MobileDraftWorktreeStart? worktree;
+  final String? worktreeId;
   final String? instanceId;
   final String? modelId;
   final String? instanceLabel;
@@ -38,6 +45,15 @@ class NewThreadForm {
   factory NewThreadForm.fromJson(Map<String, dynamic> json) => NewThreadForm(
     text: json['text'] as String,
     projectId: json['projectId'] as String?,
+    preferredProjectName: json['preferredProjectName'] as String?,
+    worktree: switch (json['worktree']) {
+      null => null,
+      final Map<String, dynamic> start => MobileDraftWorktreeStart.fromJson(
+        start,
+      ),
+      _ => throw const FormatException('Invalid worktree draft'),
+    },
+    worktreeId: json['worktreeId'] as String?,
     instanceId: json['instanceId'] as String?,
     modelId: json['modelId'] as String?,
     instanceLabel: json['instanceLabel'] as String?,
@@ -52,6 +68,10 @@ class NewThreadForm {
   Map<String, Object?> toJson() => {
     'text': text,
     'projectId': projectId,
+    if (preferredProjectName != null)
+      'preferredProjectName': preferredProjectName,
+    if (worktree != null) 'worktree': worktree!.toJson(),
+    if (worktreeId != null) 'worktreeId': worktreeId,
     'instanceId': instanceId,
     'modelId': modelId,
     'instanceLabel': instanceLabel,
@@ -65,6 +85,8 @@ class NewThreadForm {
   NewThreadForm copyWith({
     String? text,
     String? projectId,
+    MobileDraftWorktreeStart? worktree,
+    String? worktreeId,
     String? instanceId,
     String? modelId,
     String? instanceLabel,
@@ -73,9 +95,14 @@ class NewThreadForm {
     bool? planMode,
     List<DraftAttachmentRecord>? attachments,
     bool resetModel = false,
+    bool resetWorkspace = false,
+    bool clearPreferredProject = false,
   }) => NewThreadForm(
     text: text ?? this.text,
     projectId: projectId ?? this.projectId,
+    preferredProjectName: clearPreferredProject ? null : preferredProjectName,
+    worktree: worktree ?? (resetWorkspace ? null : this.worktree),
+    worktreeId: worktreeId ?? (resetWorkspace ? null : this.worktreeId),
     instanceId: instanceId ?? this.instanceId,
     modelId: resetModel ? null : modelId ?? this.modelId,
     instanceLabel: instanceLabel ?? this.instanceLabel,
@@ -100,6 +127,10 @@ class NewThreadForm {
         ].every((match) => match);
     return text == command.text &&
         projectId == command.projectId &&
+        (worktree == null) == (command.worktree == null) &&
+        worktree?.baseRef == command.worktree?.baseRef &&
+        worktree?.branch == command.worktree?.branch &&
+        worktreeId == command.worktreeId &&
         instanceId == command.instanceId &&
         modelId == command.modelId &&
         permissionMode == command.permissionMode &&
@@ -183,6 +214,9 @@ class NewThreadDraftStorage {
                   next.form.text.isNotEmpty ||
                   next.form.attachments.isNotEmpty ||
                   next.form.projectId != null ||
+                  next.form.preferredProjectName != null ||
+                  next.form.worktree != null ||
+                  next.form.worktreeId != null ||
                   next.form.instanceId != null ||
                   next.form.modelId != null ||
                   next.form.permissionMode != null ||
@@ -202,10 +236,32 @@ typedef DraftTarget = ({
   DraftEntry entry,
 });
 
-/// A project shortcut applies once when opening the draft, not on reconnect.
+/// 切换主机时携带的文字和项目名称，只用于首次打开目标草稿。
+class DraftHostTransfer {
+  DraftHostTransfer({
+    required String? projectName,
+    required String text,
+    bool hasAttachments = false,
+  }) : _values = (
+         projectName: projectName,
+         text: text,
+         hasAttachments: hasAttachments,
+       );
+
+  ({String? projectName, String text, bool hasAttachments})? _values;
+
+  ({String? projectName, String text, bool hasAttachments})? take() {
+    final values = _values;
+    _values = null;
+    return values;
+  }
+}
+
+/// 项目入口只在新打开草稿时应用，重连时继续用存好的工作区。
 class DraftEntry {
-  DraftEntry(this._project);
+  DraftEntry(this._project, {this.transfer});
   String? _project;
+  final DraftHostTransfer? transfer;
 
   String? takeProject() {
     final project = _project;
@@ -251,16 +307,35 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
   @override
   Future<NewThreadDraftState> build() async {
     final preferredProject = target.entry.takeProject();
-    final draft = preferredProject == null
+    final transfer = target.entry.transfer?.take();
+    var keptExisting = false;
+    final draft = preferredProject == null && transfer == null
         ? await _store._load()
-        : await _store._update(
-            (current) => current.pending == null
-                ? _DraftRecord(
-                    current.form.copyWith(projectId: preferredProject),
-                    null,
-                  )
-                : current,
-          );
+        : await _store._update((current) {
+            if (transfer != null) {
+              keptExisting =
+                  current.pending != null ||
+                  current.form.text.isNotEmpty ||
+                  current.form.attachments.isNotEmpty;
+              if (keptExisting) return current;
+              return _DraftRecord(
+                NewThreadForm(
+                  text: transfer.text,
+                  preferredProjectName: transfer.projectName,
+                ),
+                null,
+              );
+            }
+            if (current.pending != null) return current;
+            return _DraftRecord(
+              current.form.copyWith(
+                projectId: preferredProject,
+                clearPreferredProject: true,
+                resetWorkspace: current.form.projectId != preferredProject,
+              ),
+              null,
+            );
+          });
     final command = draft.pending;
     if (command != null && target.connection != null && ref.mounted) {
       try {
@@ -281,7 +356,15 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
         // Preserve the original command for another lookup.
       }
     }
-    return NewThreadDraftState(form: draft.form, pending: command);
+    return NewThreadDraftState(
+      form: draft.form,
+      pending: command,
+      notice: keptExisting
+          ? '此主机已有草稿，切换前的内容已保存在原主机。'
+          : transfer?.hasAttachments == true
+          ? '图片已保存在原主机草稿。'
+          : null,
+    );
   }
 
   void edit(NewThreadForm form) {
@@ -323,6 +406,11 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
       final supportsAttachments = connectionSupportsAttachments(
         target.connection,
       );
+      if ((form.worktree != null || form.worktreeId != null) &&
+          !connectionSupportsProjectWorktrees(target.connection)) {
+        _notice('当前主机暂不支持选择 worktree，请切换到项目文件夹。');
+        return;
+      }
       final normalizedEffort = effort?.trim();
       final effectivePlanMode = supported && (planMode ?? form.planMode);
       final command = MobileDraftCreateParams(
@@ -332,6 +420,8 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
         modelId: form.modelId,
         permissionMode: form.permissionMode!,
         text: form.text,
+        worktree: form.worktree,
+        worktreeId: form.worktreeId,
         effort:
             supported && normalizedEffort != null && normalizedEffort.isNotEmpty
             ? normalizedEffort

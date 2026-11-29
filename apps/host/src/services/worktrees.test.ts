@@ -116,6 +116,7 @@ describe("worktrees service", () => {
     await ctx.plugin(workspaceService)
     await ctx.plugin(git)
     const worktree = await ctx.worktrees.create(thread.id)
+    roots.push(worktree.path)
     await writeFile(join(worktree.path, "only-in-worktree.txt"), "agent output\n")
 
     // 文件树、git status 与 checkpoint 都要看 agent 实际工作的目录，而不是主 checkout。
@@ -130,6 +131,15 @@ describe("worktrees service", () => {
     await writeFile(join(worktree.path, "a.txt"), "changed\n")
     await ctx.git.restore(thread.id, checkpoint.commitSha)
     expect(await readFile(join(worktree.path, "a.txt"), "utf8")).toBe("one\n")
+    await expect(ctx.worktrees.remove(thread.id)).rejects.toThrow(/modified|untracked/)
+    expect(ctx.worktrees.activePath(thread.id)).toBe(worktree.path)
+    await exec(
+      "git",
+      ["restore", "--source=HEAD", "--staged", "--worktree", "--", "only-in-worktree.txt"],
+      {
+        cwd: worktree.path,
+      },
+    )
     await ctx.worktrees.remove(thread.id)
   })
 
@@ -140,11 +150,21 @@ describe("worktrees service", () => {
       activePath: null,
     })
     const first = await ctx.worktrees.create(thread.id)
+    expect(ctx.threads.get(thread.id)).toMatchObject({
+      worktreeId: first.id,
+      worktreeBranch: first.branch,
+    })
     await expect(ctx.worktrees.list(thread.id)).resolves.toEqual({
       worktrees: [first],
       activePath: first.path,
     })
+    ctx.worktrees.useProjectDirectory(thread.id)
+    expect(ctx.threads.get(thread.id)?.worktreeId).toBeUndefined()
+    expect(ctx.threads.get(thread.id)?.worktreeBranch).toBeUndefined()
+    await ctx.worktrees.switch(thread.id, first.path)
+    expect(ctx.threads.get(thread.id)?.worktreeBranch).toBe(first.branch)
     await ctx.worktrees.remove(thread.id)
+    expect(ctx.threads.get(thread.id)?.worktreeId).toBeUndefined()
     // 目录已经删掉的 worktree 不再列出。
     await expect(ctx.worktrees.list(thread.id)).resolves.toEqual({
       worktrees: [],

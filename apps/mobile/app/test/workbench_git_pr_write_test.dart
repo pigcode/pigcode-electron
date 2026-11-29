@@ -21,6 +21,7 @@ class _GitPrHost implements HostRequests {
     ),
   ];
   bool mainActive = true;
+  bool canRemoveActive = true;
   List<MobileCheckpointItem> checkpoints = const [
     MobileCheckpointItem(
       id: 'ck-1',
@@ -53,6 +54,7 @@ class _GitPrHost implements HostRequests {
         return MobileWorktreeListResult(
           worktrees: worktrees,
           mainActive: mainActive,
+          canRemoveActive: canRemoveActive,
         ).toJson();
       case MobileWorkbenchWriteMethods.worktreeCreate:
         const created = MobileWorktreeItem(
@@ -95,6 +97,18 @@ class _GitPrHost implements HostRequests {
         worktrees = worktrees.where((w) => !w.active).toList();
         mainActive = true;
         return {'removed': true};
+      case MobileWorkbenchWriteMethods.worktreeUseProjectDirectory:
+        mainActive = true;
+        worktrees = [
+          for (final item in worktrees)
+            MobileWorktreeItem(
+              id: item.id,
+              name: item.name,
+              branch: item.branch,
+              active: false,
+            ),
+        ];
+        return {'ok': true};
       case MobileWorkbenchWriteMethods.checkpointList:
         return MobileCheckpointListResult(checkpoints: checkpoints).toJson();
       case MobileWorkbenchWriteMethods.checkpointCreate:
@@ -198,15 +212,20 @@ class _GitPrHost implements HostRequests {
 }
 
 class _FakeGitPrConnection implements MobileConnection {
-  _FakeGitPrConnection(HostRequests host, {this.supportsWorkbenchWrite = true})
-    : workbench = MobileWorkbenchCommands(host, supportsWorkbenchRead: true),
-      workbenchWrite = MobileWorkbenchWriteClient(
-        host,
-        supportsWorkbenchWrite: supportsWorkbenchWrite,
-      );
+  _FakeGitPrConnection(
+    HostRequests host, {
+    this.supportsWorkbenchWrite = true,
+    this.supportsProjectWorktrees = false,
+  }) : workbench = MobileWorkbenchCommands(host, supportsWorkbenchRead: true),
+       workbenchWrite = MobileWorkbenchWriteClient(
+         host,
+         supportsWorkbenchWrite: supportsWorkbenchWrite,
+       );
 
   @override
   final bool supportsWorkbenchWrite;
+  @override
+  final bool supportsProjectWorktrees;
 
   @override
   bool get supportsWorkbenchRead => true;
@@ -225,6 +244,46 @@ Widget _app(Widget child) =>
     MaterialApp(theme: pigcodeTheme(Brightness.light), home: child);
 
 void main() {
+  testWidgets('共享 worktree 可切回项目文件夹，仍保留原 worktree', (tester) async {
+    final host = _GitPrHost()
+      ..mainActive = false
+      ..canRemoveActive = false
+      ..worktrees = const [
+        MobileWorktreeItem(
+          id: 'wt-1',
+          name: 'shared',
+          branch: 'feature/shared',
+          active: true,
+        ),
+      ];
+    var changes = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: GitWorkbenchTab(
+            connection: _FakeGitPrConnection(
+              host,
+              supportsProjectWorktrees: true,
+            ),
+            threadId: 'thread-1',
+            onWorkspaceMutated: () => changes++,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(GitWorkbenchTab.removeWorktreeButtonKey), findsNothing);
+    await tester.tap(find.byKey(GitWorkbenchTab.useProjectDirectoryButtonKey));
+    await tester.pumpAndSettle();
+    expect(changes, 1);
+    expect(host.worktrees.single.active, isFalse);
+    expect(find.text('feature/shared'), findsOneWidget);
+    expect(
+      find.byKey(GitWorkbenchTab.useProjectDirectoryButtonKey),
+      findsNothing,
+    );
+  });
+
   testWidgets(
     'shows 4 workbench tabs and completes worktree & ADR 0003 checkpoint workflows in Git tab',
     (tester) async {

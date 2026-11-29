@@ -151,6 +151,10 @@ export const threadSchema = z.object({
   readTarget: threadReadTargetSchema.optional(),
   /** 最近一次手动标未读的轮次和版本，在会话运行中仍保留。 */
   manualUnread: threadReadTargetSchema.optional(),
+  /** 绑定的项目 worktree id；运行在项目根目录时缺省。 */
+  worktreeId: z.string().min(1).nullable().optional(),
+  /** 绑定 worktree 的分支名（游离 HEAD 时为目录名）；供侧栏工作区卡直接标识。 */
+  worktreeBranch: z.string().min(1).nullable().optional(),
 })
 
 /** 一次运行的生命周期状态。 */
@@ -321,15 +325,25 @@ export const scheduleRuleSchema = z.discriminatedUnion("kind", [
 /** 定时任务的状态：运行中、已暂停，或者过了结束日期、不会再运行的已完成。 */
 export const scheduleStatusSchema = z.enum(["active", "paused", "completed"])
 
-/** 分支选择器使用完整 ref，以免混淆同名的本地和远端分支。 */
+/** 从完整分支 ref、当前 HEAD 或指定的提交开始。 */
 export const worktreeStartSchema = z.object({
   baseRef: z
     .string()
     .max(4096)
-    .regex(/^refs\/(heads|remotes)\/.+/)
+    .regex(/^(?:HEAD|refs\/(?:heads|remotes)\/.+|[0-9a-fA-F]{7,64})$/)
     .optional(),
+  branch: z.string().trim().min(1).max(240).optional(),
 })
 export type WorktreeStart = z.infer<typeof worktreeStartSchema>
+
+/** 项目所在主机上可以用来启动会话的工作树。 */
+export interface ProjectWorktree {
+  id: string
+  path: string
+  branch: string | null
+  external: boolean
+  threadCount: number
+}
 
 export const threadReferencesSchema = z
   .array(z.object({ kind: z.literal("thread"), threadId: z.string().min(1) }))

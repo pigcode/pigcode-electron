@@ -25,9 +25,11 @@ export function useWorktrees(
   threadId: string | null,
   onError: (message: string) => void,
   onChanged: () => void,
+  checkoutRevision: number,
 ) {
   const [worktrees, setWorktrees] = useState<WorktreeRecord[]>([])
   const [activePath, setActivePath] = useState<string | null>(null)
+  const [canRemoveActive, setCanRemoveActive] = useState(true)
   const [busy, setBusy] = useState(false)
 
   // 重开应用后从 Host 恢复列表与当前选择。
@@ -35,6 +37,7 @@ export function useWorktrees(
     if (!threadId) {
       setWorktrees([])
       setActivePath(null)
+      setCanRemoveActive(true)
       return undefined
     }
     let cancelled = false
@@ -42,18 +45,20 @@ export function useWorktrees(
       connection.call("worktree.list", { threadId }) as Promise<{
         worktrees: WorktreeRecord[]
         activePath: string | null
+        canRemoveActive?: false
       }>
     )
       .then((result) => {
         if (cancelled) return
         setWorktrees(result.worktrees)
         setActivePath(result.activePath)
+        setCanRemoveActive(result.canRemoveActive !== false)
       })
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
-  }, [connection, threadId])
+  }, [connection, threadId, checkoutRevision])
 
   async function run(action: (threadId: string) => Promise<void>): Promise<void> {
     if (!threadId) return
@@ -73,6 +78,7 @@ export function useWorktrees(
     available: threadId !== null,
     worktrees,
     activePath,
+    canRemoveActive,
     busy,
     create: () =>
       run(async (threadId) => {
@@ -90,6 +96,11 @@ export function useWorktrees(
           path,
         })) as WorktreeRecord
         setActivePath(worktree.path)
+      }),
+    useProjectDirectory: () =>
+      run(async (threadId) => {
+        await connection.call("worktree.useProjectDirectory", { threadId })
+        setActivePath(null)
       }),
     remove: () =>
       run(async (threadId) => {

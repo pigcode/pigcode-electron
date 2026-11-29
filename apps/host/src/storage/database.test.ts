@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { openDatabase } from "./database"
-import { SCHEMA_VERSION } from "./migrations"
+import { migrate, SCHEMA_VERSION } from "./migrations"
 
 function columns(db: Database.Database, table: string): string[] {
   return (db.pragma(`table_info(${table})`) as Array<{ name: string }>).map((column) => column.name)
@@ -14,7 +14,7 @@ function columns(db: Database.Database, table: string): string[] {
 describe("openDatabase", () => {
   it("creates the whole schema in one step, with foreign keys on", () => {
     const db = openDatabase(":memory:")
-    expect(SCHEMA_VERSION).toBe(15)
+    expect(SCHEMA_VERSION).toBe(16)
     expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION)
     expect(db.pragma("foreign_keys", { simple: true })).toBe(1)
     const tables = db
@@ -49,6 +49,7 @@ describe("openDatabase", () => {
         "read_run_id",
         "read_revision",
         "manual_unread_run_id",
+        "worktree_id",
       ]),
     )
     expect(columns(db, "agent_sessions")).toEqual(expect.arrayContaining(["instance_id"]))
@@ -84,6 +85,33 @@ describe("openDatabase", () => {
       ]),
     )
     db.close()
+  })
+
+  it("keeps the active worktree of a v15 session and preserves it after session deletion", () => {
+    const db = new Database(":memory:")
+    db.pragma("foreign_keys = ON")
+    try {
+      migrate(db, 15)
+      db.exec(`
+        INSERT INTO projects (id, root_path, name, created_at) VALUES ('p', '/repo', 'Repo', '2026-01-01');
+        INSERT INTO threads (id, project_id, title, default_agent_id, permission_mode, created_at, updated_at)
+          VALUES ('t', 'p', 'Session', 'fake', 'workspace-write', '2026-01-01', '2026-01-01');
+        INSERT INTO worktrees (id, project_id, thread_id, path, status, created_at)
+          VALUES ('old', 'p', 't', '/old', 'removed', '2026-01-01'),
+                 ('current', 'p', 't', '/current', 'active', '2026-01-02');
+      `)
+      migrate(db)
+      expect(db.prepare(`SELECT worktree_id FROM threads WHERE id = 't'`).pluck().get()).toBe(
+        "current",
+      )
+      db.exec(`DELETE FROM threads WHERE id = 't'`)
+      expect(
+        db.prepare(`SELECT project_id, path, thread_id FROM worktrees WHERE id = 'current'`).get(),
+      ).toEqual({ project_id: "p", path: "/current", thread_id: null })
+      expect(db.pragma("foreign_key_check")).toEqual([])
+    } finally {
+      db.close()
+    }
   })
 
   it("leaves an up-to-date database alone when it is opened again", async () => {

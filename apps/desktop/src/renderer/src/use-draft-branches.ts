@@ -4,7 +4,7 @@ import type { GitBranches } from "@pigcode/contracts"
 import type { Connection } from "@pigcode/client-runtime"
 
 export function useDraftBranches(connection: Connection, projectId: string | null) {
-  const [branches, setBranches] = useState<GitBranches | null>(null)
+  const [branches, setBranches] = useState<GitBranches | null>()
   const [error, setError] = useState<string | null>(null)
   const request = useRef(0)
   const lastRead = useRef(0)
@@ -46,5 +46,5 @@ export function useDraftBranches(connection: Connection, projectId: string | nul
     setError(null)
   }
 
-  return { branches, error, refresh, accept }
+  return { branches: branches ?? null, loaded: branches !== undefined, error, refresh, accept }
 }

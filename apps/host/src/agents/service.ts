@@ -61,6 +61,7 @@ export interface DraftRunSelection {
   modelId: string | null
   permissionMode: RuntimeMode
   planMode?: boolean | undefined
+  bindWorktree?: (() => void) | undefined
 }
 
 export type DraftRunOptions = Pick<

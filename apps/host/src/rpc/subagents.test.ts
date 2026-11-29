@@ -1,5 +1,8 @@
 /** 验证子代理会话：挂在主会话下、带主会话近况、共用工作目录、随主会话归档。 */
 import { Context } from "cordis"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import type { AgentDriver, UserInput } from "../agents/driver"
 import { apply as agentsPlugin } from "../agents/registry"
@@ -177,13 +180,20 @@ describe("sub-agent threads", () => {
     const main = ctx.threads.create(project.id, "主会话", "rec")
     const child = ctx.threads.create(project.id, "子代理", "rec", main.id)
     expect(threadCwd(ctx, child.id)).toBe(project.rootPath)
-    ctx.storage.db
-      .prepare(
-        `INSERT INTO worktrees (id, project_id, thread_id, path, branch, status, created_at)
-         VALUES ('wt_1', ?, ?, '/tmp/pigcode-subagents-wt', 'pigcode/main', 'active', ?)`,
-      )
-      .run(project.id, main.id, new Date().toISOString())
-    expect(threadCwd(ctx, child.id)).toBe("/tmp/pigcode-subagents-wt")
-    await ctx.fiber.dispose()
+    const path = await mkdtemp(join(tmpdir(), "pigcode-subagents-wt-"))
+    try {
+      await writeFile(join(path, ".git"), "")
+      ctx.storage.db
+        .prepare(
+          `INSERT INTO worktrees (id, project_id, path, branch, status, created_at)
+           VALUES ('wt_1', ?, ?, 'pigcode/main', 'active', ?)`,
+        )
+        .run(project.id, path, new Date().toISOString())
+      ctx.storage.db.prepare(`UPDATE threads SET worktree_id = 'wt_1' WHERE id = ?`).run(main.id)
+      expect(threadCwd(ctx, child.id)).toBe(path)
+    } finally {
+      await rm(path, { recursive: true, force: true })
+      await ctx.fiber.dispose()
+    }
   })
 })

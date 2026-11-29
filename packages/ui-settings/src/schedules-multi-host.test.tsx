@@ -129,4 +129,34 @@ describe("Multi-host SchedulesPage", () => {
     await userEvent.click(await screen.findByRole("menuitemradio", { name: /Cloud VM/ }))
     expect(onTargetHostChange).toHaveBeenCalledWith("srv-2")
   })
+
+  it("shows the target host field even with a single host and triggers add remote host", async () => {
+    const onAddHost = vi.fn()
+    render(
+      <LocaleProvider locale="zh-CN">
+        <SchedulesPage
+          schedules={[]}
+          threads={[]}
+          projects={[SAMPLE_PROJECT]}
+          hosts={[LOCAL_HOST]}
+          targetHostId="local"
+          onTargetHostChange={vi.fn()}
+          onAddHost={onAddHost}
+          agentOptions={{ agents: [], catalog: {} }}
+          onCreate={vi.fn()}
+          onUpdate={vi.fn()}
+          onDelete={vi.fn()}
+          onRunNow={vi.fn()}
+          onLoadRuns={vi.fn()}
+          onDeleteRun={vi.fn()}
+        />
+      </LocaleProvider>,
+    )
+
+    await userEvent.click(screen.getByRole("button", { name: "新建任务" }))
+    expect(screen.getByText(/此任务将保存并由「Studio Mac」按计划调度执行/)).toBeTruthy()
+    await userEvent.click(screen.getByRole("button", { name: "运行主机" }))
+    await userEvent.click(await screen.findByRole("menuitem", { name: /添加远程主机/ }))
+    expect(onAddHost).toHaveBeenCalledTimes(1)
+  })
 })

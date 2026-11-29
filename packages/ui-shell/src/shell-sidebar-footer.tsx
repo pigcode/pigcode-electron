@@ -78,6 +78,8 @@ export function ShellOverlays({
   onPaletteClose,
   hosts,
   targetHostId,
+  initialProjectName,
+  onOpenAddHost,
   browseRemoteDirs,
   projects,
   threads,
@@ -92,6 +94,8 @@ export function ShellOverlays({
   onPaletteClose: () => void
   hosts?: readonly HostSummary[] | undefined
   targetHostId?: string | undefined
+  initialProjectName?: string | undefined
+  onOpenAddHost?: (() => void) | undefined
   browseRemoteDirs?: ((hostId: string, path?: string) => Promise<HostBrowseDirsResult>) | undefined
   projects: Project[]
   threads: Thread[]
@@ -107,6 +111,8 @@ export function ShellOverlays({
         onOpenChange={onDialogOpenChange}
         hosts={hosts}
         targetHostId={targetHostId}
+        initialName={initialProjectName}
+        onAddHost={onOpenAddHost}
         browseRemoteDirs={browseRemoteDirs}
         onAdd={(path, name, hostId) => onAddProject(path, name, hostId)}
       />

@@ -1,6 +1,6 @@
 /**
  * 侧栏右键菜单里有什么。会话可重命名、置顶、标读、引用、归档或恢复。
- * 项目照 Cursor 的项目菜单：先打开（查看文件、在文件管理器中打开），再重命名，然后挪动，最后从侧栏移除。
+ * 项目菜单先列文件与 worktree 操作，再列重命名、排序和移除。
  */
 import type { Thread } from "@pigcode/contracts"
 import type { MessageKey } from "@pigcode/ui-primitives"
@@ -73,6 +73,7 @@ export function projectMenu({
   next,
   browse,
   reveal,
+  manageWorktrees,
   rename,
   move,
   remove,
@@ -83,6 +84,7 @@ export function projectMenu({
   browse?: (() => void) | undefined
   /** 在文件管理器中打开项目文件夹；远程主机不传此项。 */
   reveal?: (() => void) | undefined
+  manageWorktrees?: (() => void) | undefined
   rename?: (() => void) | undefined
   move: (target: string, place: "before" | "after") => void
   remove?: (() => void) | undefined
@@ -90,8 +92,17 @@ export function projectMenu({
   const menu: RowAction[] = browse
     ? [{ id: "browse-files", label: t("files.viewProjectFiles"), run: browse }]
     : []
+  if (reveal && rename && remove) {
+    menu.push({ id: "open-folder", label: t(revealLabelKey()), run: reveal })
+  }
+  if (manageWorktrees) {
+    menu.push({
+      id: "manage-worktrees",
+      label: t("newThread.worktree.manage"),
+      run: manageWorktrees,
+    })
+  }
   if (!rename || !remove) return menu
-  if (reveal) menu.push({ id: "open-folder", label: t(revealLabelKey()), run: reveal })
   menu.push({ id: "rename", label: t("sidebar.rename"), run: rename })
   const moves: RowAction[] = []
   if (previous) {

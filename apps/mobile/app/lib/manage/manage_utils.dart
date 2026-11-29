@@ -15,6 +15,15 @@ bool connectionSupportsProjectManage(MobileConnection? connection) {
   }
 }
 
+bool connectionSupportsProjectWorktrees(MobileConnection? connection) {
+  if (connection == null) return false;
+  try {
+    return connection.supportsProjectWorktrees;
+  } on NoSuchMethodError {
+    return false;
+  }
+}
+
 bool connectionSupportsAgentManage(MobileConnection? connection) {
   if (connection == null) return false;
   try {

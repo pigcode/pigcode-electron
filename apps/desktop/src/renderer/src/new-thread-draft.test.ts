@@ -45,9 +45,9 @@ const created: Thread = {
   lastRunId: null,
 }
 
-function fakeConnection(defaultAgent: string | null = "claude") {
+function fakeConnection(defaultAgent: string | null = "claude", defaultInstance?: string) {
   const call = vi.fn(async (method: string) => {
-    if (method === "agent.default") return { id: defaultAgent }
+    if (method === "agent.default") return { id: defaultAgent, instanceId: defaultInstance }
     if (method === "thread.create") return created
     throw new Error(`unexpected ${method}`)
   })
@@ -71,9 +71,9 @@ describe("new thread draft", () => {
     expect(draftProjectId({ projects: [], activeProjectId: null })).toBeNull()
   })
 
-  it("creates the thread with the default agent and opens it as the current thread", async () => {
+  it("creates the thread with the host's default instance and opens it as the current thread", async () => {
     const store = storeWith("p2")
-    const { connection, call } = fakeConnection()
+    const { connection, call } = fakeConnection("claude", "claude-custom")
 
     await materializeDraft(connection, store, "zh-CN")
 
@@ -81,7 +81,7 @@ describe("new thread draft", () => {
       projectId: "p2",
       title: "新会话",
       agentId: "claude",
-      instanceId: "claude",
+      instanceId: "claude-custom",
     })
     expect(store.getSnapshot()).toMatchObject({
       activeThreadId: "t-new",
@@ -129,7 +129,9 @@ describe("new thread draft", () => {
       seen.push({ id: thread.id, activeWhenAnnounced: store.getSnapshot().activeThreadId })
     })
 
-    await materializeDraft(connection, store, "zh-CN", { baseRef: "refs/remotes/origin/main" })
+    await materializeDraft(connection, store, "zh-CN", {
+      worktree: { baseRef: "refs/remotes/origin/main" },
+    })
     off()
 
     // 草稿里开着的底部终端靠它交给新会话：必须赶在当前会话切过去之前。

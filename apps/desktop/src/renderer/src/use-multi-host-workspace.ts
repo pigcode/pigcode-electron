@@ -37,6 +37,8 @@ export function buildHostWorkspaceHandlers({
   return {
     onAddProject: (path: string, name?: string, targetHostId?: string) => {
       const target = pool.slot(targetHostId ?? activeSlot.id)
+      const wasDraft = activeSlot.store.getSnapshot().activeThreadId === null
+      if (wasDraft) target.store.setActiveThread(null)
       onSelectHost(target.id)
       void addProject(target.connection, target.store, path, name).catch(onSlotError(target.store))
     },

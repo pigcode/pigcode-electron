@@ -41,6 +41,7 @@ export const mobileFeatures = [
   "preview.tunnel",
   "terminal",
   "projects.manage",
+  "projects.worktrees",
   "agents.manage",
   "schedules.manage",
   "plugins.manage",

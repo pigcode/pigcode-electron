@@ -59,6 +59,8 @@ final class MobileDraftCreateParams {
     this.planMode,
     this.references,
     this.attachmentIds,
+    this.worktree,
+    this.worktreeId,
   });
   final String instanceId;
   final String commandId;
@@ -72,6 +74,8 @@ final class MobileDraftCreateParams {
   final bool? planMode;
   final List<MobileThreadReference>? references;
   final List<String>? attachmentIds;
+  final MobileDraftWorktreeStart? worktree;
+  final String? worktreeId;
 
   factory MobileDraftCreateParams.fromJson(Map<String, dynamic> json) {
     if (json.keys.any(
@@ -88,6 +92,8 @@ final class MobileDraftCreateParams {
         'planMode',
         'references',
         'attachmentIds',
+        'worktree',
+        'worktreeId',
       }.contains(key),
     )) {
       throw const FormatException(
@@ -142,10 +148,24 @@ final class MobileDraftCreateParams {
       throw const FormatException('Invalid references');
     }
     final attachmentIds = parseMobileAttachmentIds(json['attachmentIds']);
+    final worktree = json['worktree'] != null
+        ? MobileDraftWorktreeStart.fromJson(
+            json['worktree'] as Map<String, dynamic>,
+          )
+        : null;
+    final worktreeId = json['worktreeId'] != null
+        ? json['worktreeId'] as String
+        : null;
+    if (worktreeId != null && (worktreeId.isEmpty || worktreeId.length > 128)) {
+      throw const FormatException('Invalid worktreeId');
+    }
     final hasText = RegExp('\\S').hasMatch(text);
     final hasAttachments = attachmentIds != null && attachmentIds.isNotEmpty;
     if (!hasText && !hasAttachments) {
       throw const FormatException('Invalid text');
+    }
+    if (worktree != null && worktreeId != null) {
+      throw const FormatException('Choose one worktree target');
     }
     return MobileDraftCreateParams(
       instanceId: instanceId,
@@ -160,6 +180,8 @@ final class MobileDraftCreateParams {
       planMode: planMode,
       references: references,
       attachmentIds: attachmentIds,
+      worktree: worktree,
+      worktreeId: worktreeId,
     );
   }
 
@@ -176,7 +198,40 @@ final class MobileDraftCreateParams {
     'planMode': ?planMode,
     'references': ?references?.map((item) => item.toJson()).toList(),
     'attachmentIds': ?attachmentIds?.toList(),
+    'worktree': ?worktree?.toJson(),
+    'worktreeId': ?worktreeId,
   };
+}
+
+final class MobileDraftWorktreeStart {
+  const MobileDraftWorktreeStart({this.baseRef, this.branch});
+  final String? baseRef;
+  final String? branch;
+
+  factory MobileDraftWorktreeStart.fromJson(Map<String, dynamic> json) {
+    if (json.keys.any((key) => !const {'baseRef', 'branch'}.contains(key))) {
+      throw const FormatException(
+        'MobileDraftWorktreeStart contains an unknown field',
+      );
+    }
+    final baseRef = json['baseRef'] != null ? json['baseRef'] as String : null;
+    if (baseRef != null &&
+        (baseRef.length > 4096 ||
+            !RegExp(
+              '^(?:HEAD|refs\\/(?:heads|remotes)\\/.+|[0-9a-fA-F]{7,64})\$',
+            ).hasMatch(baseRef))) {
+      throw const FormatException('Invalid baseRef');
+    }
+    final branch = json['branch'] != null
+        ? (json['branch'] as String).trim()
+        : null;
+    if (branch != null && (branch.isEmpty || branch.length > 240)) {
+      throw const FormatException('Invalid branch');
+    }
+    return MobileDraftWorktreeStart(baseRef: baseRef, branch: branch);
+  }
+
+  Map<String, Object?> toJson() => {'baseRef': ?baseRef, 'branch': ?branch};
 }
 
 final class MobileDraftInstance {

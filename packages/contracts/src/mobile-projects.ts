@@ -1,5 +1,6 @@
 /** 手机端项目管理协议：基于电脑用户主目录相对路径的只读目录浏览与项目增删改。 */
 import { z } from "zod"
+import { worktreeStartSchema } from "./domain"
 
 export const MOBILE_PROJECT_BROWSE_LIMIT = 200
 export const MOBILE_PROJECT_SHORTCUT_LIMIT = 6
@@ -16,6 +17,38 @@ export const mobileProjectMethods = {
 } as const
 
 const key = z.string().min(1).max(128)
+
+export const mobileProjectWorktreeMethods = {
+  options: "mobile.project.worktree.options",
+  create: "mobile.project.worktree.create",
+  remove: "mobile.project.worktree.remove",
+} as const
+
+export const MOBILE_WORKTREE_LIMIT = 48
+export const MOBILE_WORKTREE_REF_LIMIT = 96
+export const MOBILE_WORKTREE_LABEL_LIMIT = 256
+
+export const mobileProjectWorktreeOptionsParams = z.strictObject({ projectId: key })
+export const mobileProjectWorktreeCreateParams = worktreeStartSchema
+  .strict()
+  .extend({ projectId: key })
+export const mobileProjectWorktreeRemoveParams = z.strictObject({ projectId: key, worktreeId: key })
+export const mobileProjectWorktreeItem = z.strictObject({
+  id: key,
+  name: z.string().min(1).max(MOBILE_WORKTREE_LABEL_LIMIT),
+  displayPath: z.string().min(1).max(512),
+  external: z.boolean(),
+  threadCount: z.number().int().nonnegative(),
+})
+export const mobileProjectWorktreeOptions = z.strictObject({
+  displayPath: z.string().min(1).max(512),
+  isGitRepo: z.boolean(),
+  currentBranch: z.string().max(MOBILE_WORKTREE_LABEL_LIMIT).nullable(),
+  defaultBaseRef: z.string().max(MOBILE_WORKTREE_LABEL_LIMIT).optional(),
+  baseRefs: z.array(z.string().max(MOBILE_WORKTREE_LABEL_LIMIT)).max(MOBILE_WORKTREE_REF_LIMIT),
+  worktrees: z.array(mobileProjectWorktreeItem).max(MOBILE_WORKTREE_LIMIT),
+  truncated: z.boolean(),
+})
 
 /**
  * 校验相对电脑用户主目录 `~` 的标准化路径：
@@ -54,7 +87,10 @@ export const mobileProjectShortcutSchema = z
   .object({
     label: z.string().min(1).max(80),
     relPath: mobileHomeRelPathSchema,
-    displayPath: z.string().min(1).max(MOBILE_PROJECT_REL_PATH_MAX_LENGTH + 4),
+    displayPath: z
+      .string()
+      .min(1)
+      .max(MOBILE_PROJECT_REL_PATH_MAX_LENGTH + 4),
   })
   .strict()
 
@@ -73,7 +109,10 @@ export const mobileManagedProjectSchema = z
   .object({
     id: key,
     name: z.string().min(1).max(MOBILE_PROJECT_NAME_MAX_LENGTH),
-    displayPath: z.string().min(1).max(MOBILE_PROJECT_REL_PATH_MAX_LENGTH + 4),
+    displayPath: z
+      .string()
+      .min(1)
+      .max(MOBILE_PROJECT_REL_PATH_MAX_LENGTH + 4),
     createdAt: z.string().min(1),
     threadCount: z.number().int().nonnegative(),
   })
@@ -95,7 +134,10 @@ export const mobileProjectBrowseDirsParams = z
 export const mobileProjectBrowseDirsResult = z
   .object({
     currentRelPath: mobileHomeRelPathSchema,
-    displayPath: z.string().min(1).max(MOBILE_PROJECT_REL_PATH_MAX_LENGTH + 4),
+    displayPath: z
+      .string()
+      .min(1)
+      .max(MOBILE_PROJECT_REL_PATH_MAX_LENGTH + 4),
     parentRelPath: mobileHomeRelPathSchema.nullable(),
     shortcuts: z.array(mobileProjectShortcutSchema),
     entries: z.array(mobileProjectDirEntrySchema),
@@ -116,14 +158,9 @@ export function isValidMobileDirName(value: string): boolean {
 export const mobileProjectCreateDirParams = z
   .object({
     parentRelPath: mobileHomeRelPathSchema.optional(),
-    name: z
-      .string()
-      .trim()
-      .min(1)
-      .max(255)
-      .refine(isValidMobileDirName, {
-        message: "dir name must be a non-hidden single path segment",
-      }),
+    name: z.string().trim().min(1).max(255).refine(isValidMobileDirName, {
+      message: "dir name must be a non-hidden single path segment",
+    }),
   })
   .strict()
 

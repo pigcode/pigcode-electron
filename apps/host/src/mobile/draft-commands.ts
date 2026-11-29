@@ -13,12 +13,17 @@ import {
 } from "@pigcode/contracts"
 import type { Context } from "cordis"
 import { RunQueueFullError, RunSelectionUnavailableError } from "../agents/errors"
+import type { PigcodeDatabase } from "../storage/database"
 import { commandBinding, requireMobileThread, type MobileCommandReceipts } from "./command-receipts"
 import { draftModels, draftOptions } from "./draft-catalog"
 import type { PairedDevices } from "./paired-devices"
-import { mobileParams, MobileRequestError } from "./request-error"
+import { mobileParams, MobileRequestError, mobileWorktreeError } from "./request-error"
 
 export const mobileDraftRequests: ReadonlySet<string> = new Set(Object.values(methods))
+const preparingDrafts = new WeakMap<
+  PigcodeDatabase,
+  Map<string, { binding: string; receipt: Promise<MobileDraftReceipt> }>
+>()
 
 export class MobileDraftCommands {
   constructor(
@@ -28,6 +33,7 @@ export class MobileDraftCommands {
     private readonly receipts: MobileCommandReceipts,
     private readonly supportsComposerControls = false,
     private readonly supportsAttachments = false,
+    private readonly supportsWorktrees = false,
   ) {}
 
   async dispatch(request: RpcRequest): Promise<unknown> {
@@ -54,10 +60,13 @@ export class MobileDraftCommands {
   }
 
   private parseCreateParams(input: unknown): MobileDraftCreateParams {
-    if (!this.supportsComposerControls && !this.supportsAttachments) {
+    if (!this.supportsComposerControls && !this.supportsAttachments && !this.supportsWorktrees) {
       return mobileParams(legacyMobileDraftCreateParams, input)
     }
     const parsed = mobileParams(mobileDraftCreateParams, input)
+    if (!this.supportsWorktrees && (parsed.worktree || parsed.worktreeId)) {
+      throw new MobileRequestError("INVALID_PARAMS")
+    }
     if (
       !this.supportsComposerControls &&
       (parsed.effort !== undefined ||
@@ -77,7 +86,29 @@ export class MobileDraftCommands {
     return parsed
   }
 
-  private async create({
+  private async create(input: MobileDraftCreateParams): Promise<MobileDraftReceipt> {
+    if (!input.worktree && !input.worktreeId) return this.createOnce(input)
+    const permit = this.devices.runAuthorization(this.deviceKey)
+    if (!permit()) throw new MobileRequestError("DEVICE_REVOKED")
+    const db = this.ctx.storage.db
+    const pending = preparingDrafts.get(db) ?? new Map()
+    preparingDrafts.set(db, pending)
+    const key = `${this.deviceKey}:${input.commandId}`
+    const binding = commandBinding(input)
+    const previous = pending.get(key)
+    if (previous) {
+      if (previous.binding !== binding) throw new MobileRequestError("COMMAND_ID_CONFLICT")
+      const receipt = await previous.receipt
+      if (!permit()) throw new MobileRequestError("DEVICE_REVOKED")
+      requireMobileThread(this.ctx, receipt.threadId)
+      return receipt
+    }
+    const receipt = this.createOnce(input).finally(() => pending.delete(key))
+    pending.set(key, { binding, receipt })
+    return receipt
+  }
+
+  private async createOnce({
     commandId,
     projectId,
     instanceId,
@@ -90,6 +121,8 @@ export class MobileDraftCommands {
     planMode,
     references,
     attachmentIds,
+    worktree,
+    worktreeId,
   }: MobileDraftCreateParams): Promise<MobileDraftReceipt> {
     const permit = this.devices.runAuthorization(this.deviceKey)
     const extras: Record<string, unknown> = {}
@@ -99,6 +132,8 @@ export class MobileDraftCommands {
     if (planMode !== undefined) extras.planMode = planMode
     if (references !== undefined) extras.references = references
     if (attachmentIds !== undefined) extras.attachmentIds = attachmentIds
+    if (worktree !== undefined) extras.worktree = worktree
+    if (worktreeId !== undefined) extras.worktreeId = worktreeId
     const binding =
       Object.keys(extras).length > 0
         ? commandBinding(
@@ -148,51 +183,87 @@ export class MobileDraftCommands {
       }
 
       const threadId = `th_${randomUUID()}`
+      const worktrees = this.ctx.get("worktrees")
+      if ((worktree || worktreeId) && !worktrees)
+        throw new MobileRequestError("METHOD_NOT_AVAILABLE")
+      const prepared =
+        worktree && worktrees
+          ? await worktrees.prepare(projectId, threadId, worktree).catch((error: unknown) => {
+              throw mobileWorktreeError(error, "WORKTREE_CREATE_FAILED")
+            })
+          : null
+      const attach =
+        worktreeId && worktrees
+          ? await worktrees.prepareExisting(projectId, worktreeId).catch((error: unknown) => {
+              throw mobileWorktreeError(error, "DRAFT_SELECTION_UNAVAILABLE")
+            })
+          : null
       let receipt: MobileDraftReceipt | undefined
-      await this.ctx.agents.startDraftRun(
-        {
-          threadId,
-          projectId,
-          instanceId,
-          agentId: instance.agentId,
-          modelId: modelId ?? catalog.defaultModelId ?? null,
-          permissionMode,
-          ...(planMode !== undefined ? { planMode } : {}),
-        },
-        text,
-        {
-          deviceKey: this.deviceKey,
-          isAuthorized: permit,
-          recordReceipt: (runId) => {
-            const thread = this.ctx.threads.get(threadId)!
-            receipt = {
-              method: methods.create,
-              commandId,
-              projectId,
-              threadId,
-              title: thread.title,
-              runId,
-            }
-            this.receipts.record(receipt, binding)
+      try {
+        const committedWhilePreparing = acceptExisting()
+        if (committedWhilePreparing) return committedWhilePreparing
+        this.requireProject(projectId)
+        this.requireReferences(references)
+        await this.ctx.agents.startDraftRun(
+          {
+            threadId,
+            projectId,
+            instanceId,
+            agentId: instance.agentId,
+            modelId: modelId ?? catalog.defaultModelId ?? null,
+            permissionMode,
+            ...(prepared || attach
+              ? {
+                  bindWorktree: () => {
+                    if (!permit()) throw new MobileRequestError("DEVICE_REVOKED")
+                    try {
+                      prepared?.persist(threadId)
+                      attach?.(threadId)
+                    } catch (error) {
+                      throw mobileWorktreeError(error, "DRAFT_SELECTION_UNAVAILABLE")
+                    }
+                  },
+                }
+              : {}),
+            ...(planMode !== undefined ? { planMode } : {}),
           },
-        },
-        {
-          ...(effort ? { effort } : {}),
-          ...(fast ? { fast: true } : {}),
-          ...(ultracode ? { ultracode: true } : {}),
-          ...(references && references.length > 0
-            ? {
-                references: references.map(({ kind, threadId: refThreadId }) => ({
-                  kind,
-                  threadId: refThreadId,
-                })),
+          text,
+          {
+            deviceKey: this.deviceKey,
+            isAuthorized: permit,
+            recordReceipt: (runId) => {
+              const thread = this.ctx.threads.get(threadId)!
+              receipt = {
+                method: methods.create,
+                commandId,
+                projectId,
+                threadId,
+                title: thread.title,
+                runId,
               }
-            : {}),
-          ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
-        },
-      )
-      if (!receipt) throw new Error("missing accepted draft receipt")
-      return receipt
+              this.receipts.record(receipt, binding)
+            },
+          },
+          {
+            ...(effort ? { effort } : {}),
+            ...(fast ? { fast: true } : {}),
+            ...(ultracode ? { ultracode: true } : {}),
+            ...(references && references.length > 0
+              ? {
+                  references: references.map(({ kind, threadId: refThreadId }) => ({
+                    kind,
+                    threadId: refThreadId,
+                  })),
+                }
+              : {}),
+            ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
+          },
+        )
+        if (!receipt) throw new Error("missing accepted draft receipt")
+        return receipt
+      } finally {
+        if (prepared && !this.ctx.threads.get(threadId)) await prepared.rollback()
+      }
     } catch (error) {
       const accepted = acceptExisting()
       if (accepted) return accepted

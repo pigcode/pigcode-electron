@@ -1,14 +1,17 @@
 /** 验证 Main RemoteHostManager：真实启动 Host MobileConnections、LAN Noise IK 配对、防自连/手机码、MessageChannel 转发 RPC 与撤销。 */
 import { mkdtempSync, rmSync } from "node:fs"
+import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MessageChannel } from "node:worker_threads"
 import { encodeDesktopPairingLink, rpcSuccessSchema } from "@pigcode/contracts"
 import { RpcClient } from "@pigcode/client-runtime"
+import { noiseKeyPair } from "@pigcode/host/mobile/noise"
 import { apply as workspacePlugin } from "@pigcode/host/services/workspace"
 import { mobileTestCipher, startMobileHost } from "@pigcode/host/rpc/mobile-test-fixture"
 import { afterEach, describe, expect, it } from "vitest"
 import { RemoteHostManager, type PortLike } from "./remote-host-manager"
+import { connectSavedRemoteHost } from "./remote-noise-client"
 
 const cleanupDirs: string[] = []
 
@@ -122,7 +125,11 @@ describe("RemoteHostManager integration", () => {
           status: string
           attempt: { candidate: { confirmation: string; code: string } | null } | null
         }
-        if (view.status === "verify" && view.attempt?.candidate) {
+        if (
+          view.status === "verify" &&
+          view.attempt?.candidate &&
+          manager.getPairingState().state === "verify"
+        ) {
           candidateConfirmation = view.attempt.candidate.confirmation
           verifyCode = view.attempt.candidate.code
           break
@@ -207,5 +214,27 @@ describe("RemoteHostManager integration", () => {
       manager.dispose()
       await remoteHost.stop()
     }
+  })
+
+  it("rejects immediately when a saved LAN endpoint refuses connections instead of hanging", async () => {
+    const server = createServer()
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const { port } = server.address() as { port: number }
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+
+    const hostIdentity = noiseKeyPair()
+    const clientIdentity = noiseKeyPair()
+    const started = Date.now()
+    await expect(
+      connectSavedRemoteHost({
+        hostKey: hostIdentity.publicKey.toString("base64url"),
+        lanAddresses: [`ws://127.0.0.1:${port}/ws`],
+        relayAddress: null,
+        relayToken: null,
+        clientIdentity,
+        signal: AbortSignal.timeout(3_000),
+      }),
+    ).rejects.toMatchObject({ code: "unreachable" })
+    expect(Date.now() - started).toBeLessThan(2_500)
   })
 })

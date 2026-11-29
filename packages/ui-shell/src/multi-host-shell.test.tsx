@@ -66,14 +66,13 @@ afterEach(() => {
 })
 
 describe("Multi-host WorkspaceSidebar & Shell", () => {
-  it("renders mixed host badges by default, switches to by-host groups, and omits local Finder reveal on remote projects", async () => {
+  it("uses a single project-first view without host layout switcher, shows remote badges cleanly, and omits local Finder reveal on remote projects", async () => {
     const pLocal = project("p-local", "pigcode")
     const pNas = project("p-nas", "nas-worker")
     const pGpu = project("p-gpu", "cached-gpu")
     const tLocal = thread("t-local", "p-local", "Local thread", "2026-11-28T01:00:00.000Z")
     const tGpu = thread("t-gpu", "p-gpu", "Cached offline thread", "2026-11-28T02:00:00.000Z")
     const menu = mockMenu()
-    const onAddProjectOnHost = vi.fn()
 
     render(
       <LocaleProvider locale="zh-CN">
@@ -87,7 +86,6 @@ describe("Multi-host WorkspaceSidebar & Shell", () => {
             hostOfProject={{ "p-local": LOCAL_HOST, "p-nas": NAS_ONLINE, "p-gpu": GPU_OFFLINE }}
             hostOfThread={{ "t-local": LOCAL_HOST, "t-gpu": GPU_OFFLINE }}
             onAddProject={() => {}}
-            onAddProjectOnHost={onAddProjectOnHost}
             onToggleProject={() => {}}
             onOpenThread={() => {}}
             onNewThread={() => {}}
@@ -98,22 +96,19 @@ describe("Multi-host WorkspaceSidebar & Shell", () => {
       </LocaleProvider>,
     )
 
-    // Mixed layout is default and displays host badges.
-    expect(screen.getByRole("button", { name: "混排" }).getAttribute("aria-pressed")).toBe("true")
+    // Single project-first mode only: no "混排 / 按主机" mode toggle.
+    expect(screen.queryByRole("button", { name: "混排" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "按主机" })).toBeNull()
+    // Remote-only projects display their host badges; local-only project stays uncluttered.
     expect(screen.getAllByText("Home NAS").length).toBeGreaterThan(0)
     expect(screen.getAllByTitle("Office GPU · 离线").length).toBeGreaterThan(0)
+    expect(screen.queryByText("Studio Mac")).toBeNull()
 
     // Remote project context menu does not offer local macOS/Linux file manager reveal.
     await chooseMenuItem(menu, screen.getByRole("button", { name: "nas-worker" }), "rename")
     const menuItems = (menu.mock.lastCall?.[0] ?? []) as ReadonlyArray<{ id?: string }>
     expect(menuItems.some((item) => item.id === "open-folder")).toBe(false)
     expect(menuItems.some((item) => item.id === "rename")).toBe(true)
-
-    // Switch to "按主机" grouped mode and click per-host add project on Home NAS.
-    fireEvent.click(screen.getByRole("button", { name: "按主机" }))
-    expect(window.localStorage.getItem("pigcode.hostLayout")).toBe("host")
-    fireEvent.click(screen.getByRole("button", { name: "添加项目 (Home NAS)" }))
-    expect(onAddProjectOnHost).toHaveBeenCalledWith("nas-1")
   })
 
   it("shows host cluster summary pill and add remote host trigger in Shell footer", () => {
@@ -255,5 +250,48 @@ describe("Multi-host WorkspaceSidebar & Shell", () => {
     await userEvent.click(scopeTrigger)
     await userEvent.click(await screen.findByRole("menuitemradio", { name: /Home NAS/ }))
     expect(onSelectSettingsHost).toHaveBeenCalledWith("nas-1")
+  })
+
+  it("merges same-named logical projects across hosts into one project with per-host workspace badges underneath", async () => {
+    const pLocal = project("p-local", "pigcode")
+    const pNas = project("p-nas", "Pigcode")
+    const tLocal = thread("t-local", "p-local", "Local feature", "2026-11-28T01:00:00.000Z")
+    const tNas = thread("t-nas", "p-nas", "Remote build", "2026-11-28T02:00:00.000Z", {
+      worktreeId: "wt-1",
+      worktreeBranch: "feature/remote-workspace",
+    })
+    const onOpenThread = vi.fn()
+
+    render(
+      <LocaleProvider locale="zh-CN">
+        <ToastProvider>
+          <WorkspaceSidebar
+            projects={[pLocal, pNas]}
+            threads={[tLocal, tNas]}
+            activeThreadId={null}
+            expandedProjects={{ "p-local": true, "p-nas": true }}
+            hosts={[LOCAL_HOST, NAS_ONLINE]}
+            hostOfProject={{ "p-local": LOCAL_HOST, "p-nas": NAS_ONLINE }}
+            hostOfThread={{ "t-local": LOCAL_HOST, "t-nas": NAS_ONLINE }}
+            onAddProject={() => {}}
+            onToggleProject={() => {}}
+            onOpenThread={onOpenThread}
+            onNewThread={() => {}}
+          />
+        </ToastProvider>
+      </LocaleProvider>,
+    )
+
+    // Unified project-first sidebar collapses both checkouts into one project with workspaces underneath.
+    expect(document.querySelectorAll(".proj-block")).toHaveLength(1)
+    expect(screen.getByLabelText("2 台主机")).toBeTruthy()
+    expect(screen.getByText("Local feature")).toBeTruthy()
+    expect(screen.getByText("Remote build")).toBeTruthy()
+    expect(screen.getByText("本机")).toBeTruthy()
+    expect(screen.getByText("Home NAS")).toBeTruthy()
+    expect(screen.getByText("feature/remote-workspace")).toBeTruthy()
+
+    await userEvent.click(screen.getByRole("button", { name: /Remote build/ }))
+    expect(onOpenThread).toHaveBeenCalledWith("t-nas")
   })
 })

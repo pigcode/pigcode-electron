@@ -39,6 +39,9 @@ export type MobileErrorCode =
   | "PROJECT_PATH_FORBIDDEN"
   | "PROJECT_NOT_DIRECTORY"
   | "PROJECT_DIR_EXISTS"
+  | "GIT_INVALID_BRANCH_NAME"
+  | "WORKTREE_CREATE_FAILED"
+  | "WORKTREE_REMOVE_FAILED"
   | "AGENT_NOT_FOUND"
   | "AGENT_INSTANCE_NOT_FOUND"
   | "AGENT_INSTANCE_ID_TAKEN"
@@ -62,7 +65,7 @@ export const mobileErrorMessages: Record<MobileErrorCode, string> = {
   DEVICE_REVOKED: "这部手机的配对已失效。",
   THREAD_BUSY: "会话已有运行中的一轮，请等它结束后再发送。",
   RUN_QUEUE_FULL: "电脑的运行队列已满，请稍后发送。",
-  DRAFT_SELECTION_UNAVAILABLE: "草稿选中的项目、Agent 实例、模型或权限已不可用。",
+  DRAFT_SELECTION_UNAVAILABLE: "草稿选中的项目、工作区、Agent 实例、模型或权限已不可用。",
   QUEUE_MESSAGE_UNAVAILABLE: "这条待发消息已处理或不可用。",
   QUEUE_STALE_RUN: "当前运行已变化，请重新查看队列。",
   QUEUE_LIMIT: "待发队列已满，请稍后发送。",
@@ -93,6 +96,9 @@ export const mobileErrorMessages: Record<MobileErrorCode, string> = {
   PROJECT_PATH_FORBIDDEN: "该目录受系统保护或超出允许范围，无法访问。",
   PROJECT_NOT_DIRECTORY: "目标路径不存在或不是文件夹。",
   PROJECT_DIR_EXISTS: "该目录下已存在同名文件夹。",
+  GIT_INVALID_BRANCH_NAME: "请输入有效的 Git 分支名。",
+  WORKTREE_CREATE_FAILED: "没能创建 worktree，请检查起点和分支名。",
+  WORKTREE_REMOVE_FAILED: "没能移除 worktree，请检查是否还有会话使用它或目录里还有本地改动。",
   AGENT_NOT_FOUND: "电脑上未找到这个 Agent。",
   AGENT_INSTANCE_NOT_FOUND: "电脑上未找到这个 Agent 实例。",
   AGENT_INSTANCE_ID_TAKEN: "这个实例 ID 已被使用，请换一个名称。",
@@ -114,6 +120,16 @@ export class MobileRequestError extends Error {
   ) {
     super(message?.trim() ? message.trim() : mobileErrorMessages[code])
   }
+}
+
+export function mobileWorktreeError(
+  error: unknown,
+  fallback: "WORKTREE_CREATE_FAILED" | "WORKTREE_REMOVE_FAILED" | "DRAFT_SELECTION_UNAVAILABLE",
+): MobileRequestError {
+  if (error instanceof MobileRequestError) return error
+  if (error instanceof Error && "code" in error && error.code === "GIT_INVALID_BRANCH_NAME")
+    return new MobileRequestError("GIT_INVALID_BRANCH_NAME")
+  return new MobileRequestError(fallback)
 }
 
 export function mobileParams<T>(

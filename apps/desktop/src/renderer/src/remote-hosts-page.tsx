@@ -4,6 +4,7 @@
  * 其次配置默认目标主机策略，最后管理已添加的远程主机与无头 CLI 接入引导。
  */
 import { useEffect, useRef, useState } from "react"
+import { Check, Copy } from "lucide-react"
 import {
   HOST_LOCAL_ID,
   desktopPairingViewSchema,
@@ -19,6 +20,7 @@ import {
   Button,
   Dialog,
   HostDot,
+  HostIcon,
   HostPickerMenu,
   Input,
   SettingPage,
@@ -162,14 +164,15 @@ export function RemoteHostsSettingsPage({ deps }: { deps: CoreDeps }) {
       {/* 1. 置顶核心功能：共享当前本机 */}
       <SettingSection title={t("settings.remoteHosts.share.title")}>
         <SettingRow
-          title={t("settings.remoteHosts.share.description")}
+          title={t("settings.remoteHosts.share.shortTitle")}
           description={
-            relayConfigured === false ? t("settings.remoteHosts.share.noRelayNote") : undefined
+            relayConfigured === false
+              ? t("settings.remoteHosts.share.noRelayNote")
+              : t("settings.remoteHosts.share.description")
           }
         >
           <Button
             size="sm"
-            variant="primary"
             disabled={!localConnected || shareWorking}
             onClick={() => void runShare(() => connection.call("desktop.pairing.start", {}))}
           >
@@ -181,9 +184,9 @@ export function RemoteHostsSettingsPage({ deps }: { deps: CoreDeps }) {
           </Button>
         </SettingRow>
 
-        {attempt?.link ? (
-          <SettingRow
-            title={
+        {attempt || shareStatusText ? (
+          <div className="host-share-panel">
+            {attempt?.link ? (
               <div className="host-link-box">
                 <span className="host-link-code truncate">{attempt.link}</span>
                 <Button
@@ -191,58 +194,75 @@ export function RemoteHostsSettingsPage({ deps }: { deps: CoreDeps }) {
                   type="button"
                   onClick={() => void copyText(attempt.link!).then(() => setCopiedLink(true))}
                 >
+                  {copiedLink ? (
+                    <Check className="ic ic-sm" aria-hidden="true" />
+                  ) : (
+                    <Copy className="ic ic-sm" aria-hidden="true" />
+                  )}
                   {copiedLink
                     ? t("settings.remoteHosts.share.copied")
                     : t("settings.remoteHosts.share.copyLink")}
                 </Button>
               </div>
-            }
-          />
-        ) : null}
+            ) : null}
 
-        {attempt ? (
-          <SettingRow
-            title={t("settings.remoteHosts.share.expires")}
-            description={<span className="mono">{remaining}</span>}
-          >
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={shareWorking}
-              onClick={() =>
-                void runShare(() => connection.call("desktop.pairing.cancel", { id: attempt.id }))
-              }
-            >
-              {t("settings.remoteHosts.share.cancel")}
-            </Button>
-          </SettingRow>
-        ) : null}
+            {attempt ? (
+              <div className="host-share-meta">
+                <div className="host-share-meta-left">
+                  <span>
+                    {t("settings.remoteHosts.share.expires")}{" "}
+                    <span className="host-countdown">{remaining}</span>
+                  </span>
+                  {shareStatusText ? <span role="status">{shareStatusText}</span> : null}
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={shareWorking}
+                  onClick={() =>
+                    void runShare(() =>
+                      connection.call("desktop.pairing.cancel", { id: attempt.id }),
+                    )
+                  }
+                >
+                  {t("settings.remoteHosts.share.cancel")}
+                </Button>
+              </div>
+            ) : shareStatusText ? (
+              <div className="host-share-meta">
+                <span role="status">{shareStatusText}</span>
+              </div>
+            ) : null}
 
-        {attempt && candidate ? (
-          <SettingRow
-            title={`${t("settings.remoteHosts.share.candidateTitle")} · ${candidate.name} (${candidate.platform})`}
-            description={<span className="host-verify-digits">{candidate.code}</span>}
-          >
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={shareWorking || seconds === 0}
-              onClick={() =>
-                void runShare(() =>
-                  connection.call("desktop.pairing.confirm", {
-                    id: attempt.id,
-                    confirmation: candidate.confirmation,
-                  }),
-                )
-              }
-            >
-              {t("settings.remoteHosts.share.confirmAllow")}
-            </Button>
-          </SettingRow>
-        ) : null}
-
-        {shareStatusText ? (
-          <SettingRow title={<span role="status">{shareStatusText}</span>} />
+            {attempt && candidate ? (
+              <div className="host-verify-card">
+                <div className="host-verify-copy">
+                  <span className="host-verify-title">
+                    {`${t("settings.remoteHosts.share.candidateTitle")} · ${candidate.name} (${candidate.platform})`}
+                  </span>
+                  <span className="host-verify-hint">
+                    {t("settings.remoteHosts.share.status.verify")}
+                  </span>
+                </div>
+                <span className="host-verify-digits">{candidate.code}</span>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={shareWorking || seconds === 0}
+                  onClick={() =>
+                    void runShare(() =>
+                      connection.call("desktop.pairing.confirm", {
+                        id: attempt.id,
+                        confirmation: candidate.confirmation,
+                      }),
+                    )
+                  }
+                >
+                  {t("settings.remoteHosts.share.confirmAllow")}
+                </Button>
+              </div>
+            ) : null}
+          </div>
         ) : null}
       </SettingSection>
 
@@ -294,6 +314,9 @@ export function RemoteHostsSettingsPage({ deps }: { deps: CoreDeps }) {
           <HostPickerMenu
             hosts={poolSnap.hosts}
             value={poolSnap.defaults.defaultTargetHostId}
+            variant="field"
+            className="host-setting-picker"
+            onAddHost={() => setAddOpen(true)}
             onChange={(hostId) => void window.pigcodeNative?.hosts?.setDefault(hostId)}
           />
         </SettingRow>
@@ -306,9 +329,12 @@ export function RemoteHostsSettingsPage({ deps }: { deps: CoreDeps }) {
             <SettingRow
               key={host.id}
               title={
-                <span className="settings-scope-trigger-main">
+                <span className="host-row-lead">
+                  <span className="host-row-icon">
+                    <HostIcon kind={host.kind} />
+                  </span>
                   <HostDot color={host.badgeColor} offline={host.status !== "connected"} />
-                  <span>{host.name}</span>
+                  <span className="truncate">{host.name}</span>
                 </span>
               }
               description={[
@@ -321,28 +347,30 @@ export function RemoteHostsSettingsPage({ deps }: { deps: CoreDeps }) {
                 .filter(Boolean)
                 .join(" · ")}
             >
-              {host.status !== "connected" ? (
+              <div className="host-row-actions">
+                {host.status !== "connected" ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => void window.pigcodeNative?.hosts?.reconnect(host.id)}
+                  >
+                    {t("hosts.reconnect")}
+                  </Button>
+                ) : null}
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={() => void window.pigcodeNative?.hosts?.reconnect(host.id)}
+                  onClick={() => {
+                    setRenamingHost(host)
+                    setRenameDraft(host.name)
+                  }}
                 >
-                  {t("hosts.reconnect")}
+                  {t("settings.remoteHosts.rename")}
                 </Button>
-              ) : null}
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  setRenamingHost(host)
-                  setRenameDraft(host.name)
-                }}
-              >
-                {t("settings.remoteHosts.rename")}
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setRemovingHost(host)}>
-                {t("settings.remoteHosts.remove")}
-              </Button>
+                <Button size="sm" variant="ghost" onClick={() => setRemovingHost(host)}>
+                  {t("settings.remoteHosts.remove")}
+                </Button>
+              </div>
             </SettingRow>
           ))
         ) : (

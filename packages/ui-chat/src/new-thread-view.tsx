@@ -275,7 +275,6 @@ export function NewThreadView({
           tall
           header={
             <>
-              {hostControls}
               <ProjectMenu
                 projects={projects}
                 projectId={ready ? projectId : null}
@@ -283,6 +282,12 @@ export function NewThreadView({
                 onAdd={onAddProject}
                 disabled={pending}
               />
+              {hostControls ? (
+                <>
+                  <span className="draft-workspace-divider" aria-hidden="true" />
+                  {hostControls}
+                </>
+              ) : null}
               {ready ? workspaceControls : null}
             </>
           }

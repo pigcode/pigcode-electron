@@ -82,6 +82,7 @@ const mobileClientFeatures = <String>[
   'preview.tunnel',
   'terminal',
   'projects.manage',
+  'projects.worktrees',
   'agents.manage',
   'schedules.manage',
   'plugins.manage',
@@ -112,6 +113,7 @@ class MobileConnection {
     this.supportsPreviewTunnel,
     this.supportsTerminal,
     this.supportsProjectManage,
+    this.supportsProjectWorktrees,
     this.supportsAgentManage,
     this.supportsScheduleManage,
     this.supportsPluginManage,
@@ -144,6 +146,7 @@ class MobileConnection {
   final bool supportsPreviewTunnel;
   final bool supportsTerminal;
   final bool supportsProjectManage;
+  final bool supportsProjectWorktrees;
   final bool supportsAgentManage;
   final bool supportsScheduleManage;
   final bool supportsPluginManage;
@@ -184,6 +187,8 @@ class MobileConnection {
     _rpc,
     supportsProjectManage: supportsProjectManage,
   );
+  late final MobileProjectWorktreesClient projectWorktrees =
+      MobileProjectWorktreesClient(_rpc, supported: supportsProjectWorktrees);
   late final MobileAgentManageClient agents = MobileAgentManageClient(
     _rpc,
     supportsAgentManage: supportsAgentManage,
@@ -635,6 +640,7 @@ class MobileConnection {
         (welcome['features'] as List).contains('preview.tunnel'),
         (welcome['features'] as List).contains('terminal'),
         (welcome['features'] as List).contains('projects.manage'),
+        (welcome['features'] as List).contains('projects.worktrees'),
         (welcome['features'] as List).contains('agents.manage'),
         (welcome['features'] as List).contains('schedules.manage'),
         (welcome['features'] as List).contains('plugins.manage'),

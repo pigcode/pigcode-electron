@@ -11,6 +11,7 @@ import {
   useContributions,
   type AppStore,
   type Connection,
+  type LogicalProjectGroup,
 } from "@pigcode/client-runtime"
 import type { HostSummary } from "@pigcode/contracts"
 import { useLocale } from "@pigcode/ui-primitives"
@@ -69,7 +70,11 @@ export interface ChatControls {
   onCheckoutChanged?: () => void
   hosts?: readonly HostSummary[] | undefined
   activeHost?: HostSummary | undefined
+  logicalProjects?: readonly LogicalProjectGroup[] | undefined
   onSelectHost?: ((hostId: string) => void) | undefined
+  onSelectProjectTarget?: ((hostId: string, projectId: string) => void) | undefined
+  onBindProjectOnHost?: ((hostId: string, projectName?: string) => void) | undefined
+  onAddHost?: (() => void) | undefined
 }
 
 /** 聊天页容器。 */
@@ -87,7 +92,11 @@ export function ChatViewContainer({
   onCheckoutChanged,
   hosts,
   activeHost,
+  logicalProjects,
   onSelectHost,
+  onSelectProjectTarget,
+  onBindProjectOnHost,
+  onAddHost,
 }: { deps: CoreDeps } & ChatControls) {
   const state = useAppStore(deps.store)
   const { t } = useLocale()
@@ -295,7 +304,11 @@ export function ChatViewContainer({
         deps={deps}
         hosts={hosts}
         activeHost={activeHost}
+        logicalProjects={logicalProjects}
         onSelectHost={onSelectHost}
+        onSelectProjectTarget={onSelectProjectTarget}
+        onBindProjectOnHost={onBindProjectOnHost}
+        onAddHost={onAddHost}
         agents={agents}
         catalog={catalog}
         onLoadModels={load}

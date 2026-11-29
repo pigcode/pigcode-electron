@@ -9,6 +9,7 @@ import { join, sep } from "node:path"
 import { promisify } from "node:util"
 import { ownProcessTree, PROCESS_TREE_SPAWN_OPTIONS } from "@pigcode/plugin-sdk/node"
 import { scopeCwd, threadCwd, type WorkspaceScope } from "./worktrees"
+import { assertGitBranchName } from "./worktree-git"
 
 const exec = promisify(execFile)
 
@@ -88,10 +89,7 @@ export const apply: GitPlugin = (ctx) => {
     branches: (projectId) => branches(scopeCwd(ctx, { projectId })),
     async switchBranch(projectId, branch, create = false) {
       const cwd = scopeCwd(ctx, { projectId })
-      if (branch.startsWith("-") || branch.includes("\0")) throw new Error("Invalid branch name")
-      await runGit(cwd, ["check-ref-format", `refs/heads/${branch}`]).catch(() => {
-        throw new Error(`Invalid branch name: ${branch}`)
-      })
+      await assertGitBranchName(cwd, branch)
       await runGit(cwd, [
         "switch",
         "--no-guess",
@@ -124,13 +122,25 @@ async function branches(cwd: string): Promise<GitBranches | null> {
   ])
   const localBranches: string[] = []
   const remoteBranches: string[] = []
+  let originHead: string | undefined
   for (const line of refs.split(/\r?\n/)) {
     const [ref, symbolicTarget] = line.split("\0")
+    if (ref === "refs/remotes/origin/HEAD") originHead = symbolicTarget
     if (!ref || symbolicTarget) continue
     if (ref.startsWith("refs/heads/")) localBranches.push(ref.slice("refs/heads/".length))
     if (ref.startsWith("refs/remotes/")) remoteBranches.push(ref.slice("refs/remotes/".length))
   }
-  return { currentBranch: branch, head, localBranches, remoteBranches }
+  const defaultBaseRef =
+    originHead && remoteBranches.includes(originHead.slice("refs/remotes/".length))
+      ? originHead
+      : undefined
+  return {
+    currentBranch: branch,
+    head,
+    localBranches,
+    remoteBranches,
+    ...(defaultBaseRef ? { defaultBaseRef } : {}),
+  }
 }
 
 /** 读取 porcelain 状态；分支名单独查询，detached HEAD 返回 null。 */
@@ -235,7 +245,11 @@ export async function capture(
 }
 
 /** Configured Git filters may spawn children while staging the temporary index. */
-async function stageCheckpoint(cwd: string, extraEnv: NodeJS.ProcessEnv, signal: AbortSignal): Promise<void> {
+async function stageCheckpoint(
+  cwd: string,
+  extraEnv: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<void> {
   signal.throwIfAborted()
   const child = spawn("git", ["add", "-A"], {
     ...PROCESS_TREE_SPAWN_OPTIONS,
@@ -249,12 +263,16 @@ async function stageCheckpoint(cwd: string, extraEnv: NodeJS.ProcessEnv, signal:
     stderr = (stderr + chunk).slice(-16_384)
   })
   let stopped: Promise<void> | undefined
-  const abort = () => { stopped = tree.terminate({ graceMs: 250 }) }
+  const abort = () => {
+    stopped = tree.terminate({ graceMs: 250 })
+  }
   signal.addEventListener("abort", abort, { once: true })
   try {
     await new Promise<void>((resolve, reject) => {
       child.once("error", reject)
-      child.once("close", (code) => code === 0 ? resolve() : reject(normalizeGitError({ stderr }, cwd)))
+      child.once("close", (code) =>
+        code === 0 ? resolve() : reject(normalizeGitError({ stderr }, cwd)),
+      )
       if (signal.aborted) abort()
     })
     signal.throwIfAborted()
@@ -290,7 +308,12 @@ async function affectedPaths(cwd: string, commitSha: string): Promise<string[]> 
 }
 
 /** 运行 git；exit 1 等预期失败在调用侧用 runGitOrNull 处理。 */
-async function runGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string> {
+async function runGit(
+  cwd: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<string> {
   try {
     const { stdout } = await exec("git", args, {
       cwd,
@@ -305,7 +328,11 @@ async function runGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv, sign
 }
 
 /** 允许失败的 git 调用；非 git 仓库仍然抛错，其余返回 null。 */
-async function runGitOrNull(cwd: string, args: string[], signal?: AbortSignal): Promise<string | null> {
+async function runGitOrNull(
+  cwd: string,
+  args: string[],
+  signal?: AbortSignal,
+): Promise<string | null> {
   try {
     return await runGit(cwd, args, undefined, signal)
   } catch (error) {

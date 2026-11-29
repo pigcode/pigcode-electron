@@ -1,8 +1,9 @@
 /** 验证工作台服务通过 RPC 可达，并检查终端输出通知。 */
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import type { Thread } from "@pigcode/contracts"
+import type { ProjectWorktree, Thread } from "@pigcode/contracts"
 import { FakeAgentDriver } from "../agents/fake"
 import { apply as agents } from "../agents/registry"
 import { call, createWorkbenchHarness, exec, type RpcResponse } from "./workbench-test-harness"
@@ -31,6 +32,7 @@ describe("workbench rpc", { timeout: 30_000 }, () => {
       head,
       localBranches: [initial],
       remoteBranches: ["origin/feature"],
+      defaultBaseRef: "refs/remotes/origin/feature",
     })
 
     const created = await call(transport, "2", "git.createBranch", { projectId, branch: "feature" })
@@ -111,6 +113,9 @@ describe("workbench rpc", { timeout: 30_000 }, () => {
     )
 
     const branch = (await ctx.worktrees.list(thread.id)).worktrees[0]?.branch
+    await expect(ctx.worktrees.remove(thread.id)).rejects.toThrow("ignored files")
+    expect(await readFile(join(worktree!, ".env.local"), "utf8")).toBe("copy this explicitly")
+    await rm(join(worktree!, ".env.local"))
     await ctx.worktrees.remove(thread.id)
     const recreated = await ctx.worktrees.create(thread.id)
     roots.push(recreated.path)
@@ -118,8 +123,112 @@ describe("workbench rpc", { timeout: 30_000 }, () => {
     expect(ctx.workspace.root(thread.id)).toBe(join(recreated.path, "app"))
   })
 
+  it("creates a worktree without a session, reuses it, and removes its directory after detaching", async () => {
+    const { project, ctx, root, transport, thread } = await setupWorkbenchRpc()
+    await ctx.plugin(agents)
+    ctx.agents.register(new FakeAgentDriver())
+    const git = (...args: string[]) => exec("git", args, { cwd: root })
+    const baseRef = (await git("rev-parse", "HEAD")).stdout.trim().slice(0, 12)
+    const created = await call(transport, "1", "project.worktree.create", {
+      projectId: project.id,
+      baseRef,
+      branch: "feature/reusable",
+    })
+    expect(created.error).toBeUndefined()
+    const checkout = created.result as ProjectWorktree
+    roots.push(checkout.path)
+    expect(checkout).toMatchObject({ branch: "feature/reusable", external: false, threadCount: 0 })
+    expect(ctx.threads.list(project.id)).toEqual([thread])
+
+    const params = { projectId: project.id, worktreeId: checkout.id, requestId: randomUUID() }
+    const first = (await call(transport, "2", "thread.create", params)).result as Thread
+    expect((await call(transport, "3", "thread.create", params)).result).toEqual(first)
+    const second = (
+      await call(transport, "4", "thread.create", {
+        ...params,
+        requestId: randomUUID(),
+      })
+    ).result as Thread
+    expect(first.id).not.toBe(second.id)
+    expect(ctx.workspace.root(first.id)).toBe(checkout.path)
+    expect(ctx.workspace.root(second.id)).toBe(checkout.path)
+    expect(
+      (await call(transport, "5", "project.worktree.list", { projectId: project.id })).result,
+    ).toEqual([expect.objectContaining({ id: checkout.id, threadCount: 2 })])
+
+    const foreignProject = ctx.projects.add(checkout.path)
+    expect(
+      (
+        await call(transport, "6", "thread.create", {
+          projectId: foreignProject.id,
+          worktreeId: checkout.id,
+        })
+      ).error?.message,
+    ).toContain("worktree not found")
+    const removeParams = { projectId: project.id, worktreeId: checkout.id }
+    expect(
+      (await call(transport, "7", "project.worktree.remove", removeParams)).error?.message,
+    ).toContain("still used")
+    expect(
+      (await call(transport, "8", "worktree.remove", { threadId: first.id })).error?.message,
+    ).toContain("still used")
+    expect(
+      (await call(transport, "9", "worktree.useProjectDirectory", { threadId: first.id })).error,
+    ).toBeUndefined()
+    expect(ctx.workspace.root(first.id)).toBe(root)
+    expect(ctx.threads.remove(second.id)).toBe(true)
+    expect(
+      (await call(transport, "10", "project.worktree.remove", removeParams)).error,
+    ).toBeUndefined()
+    expect((await git("worktree", "list", "--porcelain")).stdout).not.toContain(checkout.path)
+    expect((await git("branch", "--list", "feature/reusable")).stdout.trim()).toBe(
+      "feature/reusable",
+    )
+    expect(ctx.threads.get(first.id)).toBeDefined()
+  })
+
+  it("reuses a Git-created worktree and reports when the checkout goes away", async () => {
+    const { project, ctx, root, transport } = await setupWorkbenchRpc()
+    await ctx.plugin(agents)
+    ctx.agents.register(new FakeAgentDriver())
+    const git = (...args: string[]) => exec("git", args, { cwd: root })
+    const path = join(root, "..", `pigcode-external-${randomUUID()}`)
+    roots.push(path)
+    await git("worktree", "add", "-b", "feature/external", path)
+
+    const catalog = (
+      await call(transport, "1", "project.worktree.list", {
+        projectId: project.id,
+      })
+    ).result as ProjectWorktree[]
+    expect(catalog).toEqual([
+      expect.objectContaining({ branch: "feature/external", external: true }),
+    ])
+    const checkout = catalog[0]!
+    const session = (
+      await call(transport, "2", "thread.create", {
+        projectId: project.id,
+        worktreeId: checkout.id,
+      })
+    ).result as Thread
+    expect(ctx.workspace.root(session.id)).toBe(checkout.path)
+    expect(
+      (await call(transport, "3", "worktree.remove", { threadId: session.id })).error?.message,
+    ).toContain("external")
+    await git("worktree", "remove", path)
+    expect(
+      (await call(transport, "4", "workspace.root", { threadId: session.id })).error?.message,
+    ).toContain("directory is missing")
+    expect(
+      (await call(transport, "5", "worktree.useProjectDirectory", { threadId: session.id })).error,
+    ).toBeUndefined()
+    expect(ctx.workspace.root(session.id)).toBe(root)
+  })
+
   it("leaves no thread or worktree when the selected branch cannot be used", async () => {
     const { ctx, root, project, transport } = await setupWorkbenchRpc()
+    await ctx.plugin(agents)
+    ctx.agents.register(new FakeAgentDriver())
     const git = (...args: string[]) => exec("git", args, { cwd: root })
     const before = (await git("worktree", "list", "--porcelain")).stdout
     const refs = (await git("for-each-ref", "refs/heads")).stdout

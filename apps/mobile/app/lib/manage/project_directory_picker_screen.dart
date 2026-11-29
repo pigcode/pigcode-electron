@@ -21,6 +21,7 @@ class ProjectDirectoryPickerScreen extends StatefulWidget {
   const ProjectDirectoryPickerScreen({
     super.key,
     required this.connectionListenable,
+    this.projectName,
   });
 
   static const selectCurrentButtonKey = ValueKey(
@@ -38,14 +39,17 @@ class ProjectDirectoryPickerScreen extends StatefulWidget {
       ValueKey('project-picker-add-$relPath');
 
   final ValueListenable<MobileConnection?> connectionListenable;
+  final String? projectName;
 
   static Future<MobileManagedProject?> open(
     BuildContext context, {
     required ValueListenable<MobileConnection?> connectionListenable,
+    String? projectName,
   }) => Navigator.of(context).push<MobileManagedProject>(
     MaterialPageRoute<MobileManagedProject>(
       builder: (_) => ProjectDirectoryPickerScreen(
         connectionListenable: connectionListenable,
+        projectName: projectName,
       ),
     ),
   );
@@ -151,7 +155,7 @@ class _ProjectDirectoryPickerScreenState
     final chosenName = await _showAddProjectSheet(
       context,
       displayPath: displayPath,
-      defaultName: defaultName,
+      defaultName: widget.projectName ?? defaultName,
     );
     if (chosenName == null || !mounted) return;
 

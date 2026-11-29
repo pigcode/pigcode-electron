@@ -1,59 +1,108 @@
 /** 新会话输入框上方的分支与 worktree 控件。 */
-import { useEffect, useId, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Check, ChevronDown, GitBranch, GitBranchPlus, Search } from "lucide-react"
 import type { GitBranches, WorktreeStart } from "@pigcode/contracts"
 import {
   Autocomplete,
   Button,
   Dialog,
+  Field,
   Input,
   Popover,
   Switch,
+  toHostError,
   useLocale,
 } from "@pigcode/ui-primitives"
+import type { Connection } from "@pigcode/client-runtime"
+import type { DraftWorktree } from "./new-thread-draft"
+import { ProjectWorktreeMenu } from "./project-worktree-menu"
 
-interface Props {
+interface BranchControls {
   branches: GitBranches | null
-  worktree: WorktreeStart | null
   disabled: boolean
   onOpenBranches: () => void
   onSwitchBranch?: (branch: string) => void
-  onWorktree: (worktree: WorktreeStart | null) => void
   onCreateBranch?: (branch: string) => Promise<unknown>
 }
+
+type Props = BranchControls &
+  (
+    | {
+        connection: Connection
+        projectId: string
+        branchErrorId?: string | undefined
+        worktree: DraftWorktree
+        onWorktree: (worktree: DraftWorktree) => void
+      }
+    | {
+        connection?: never
+        projectId?: never
+        worktree: WorktreeStart | null
+        onWorktree: (worktree: WorktreeStart | null) => void
+      }
+  )
 
 export function DraftWorkspaceControls(props: Props) {
   const { t } = useLocale()
   const [creating, setCreating] = useState(false)
-  const { branches, worktree, disabled } = props
-  const canCreateWorktree = Boolean(
-    branches?.head || branches?.localBranches.length || branches?.remoteBranches.length,
-  )
+  const { branches, worktree: target, disabled } = props
+  const existing = target && "worktreeId" in target
+  const worktree = existing ? null : target
 
   if (!branches) return null
 
   return (
     <>
       <span className="draft-workspace-divider" aria-hidden="true" />
-      {worktree || props.onSwitchBranch ? (
-        <BranchPicker
-          {...props}
+      {props.connection ? (
+        <ProjectWorktreeMenu
+          connection={props.connection}
+          projectId={props.projectId}
           branches={branches}
-          onCreate={props.onCreateBranch ? () => setCreating(true) : undefined}
+          value={target}
+          disabled={disabled}
+          onChange={props.onWorktree}
         />
       ) : null}
-      <label
-        className="draft-worktree"
-        data-checked={worktree !== null || undefined}
-        title={t(canCreateWorktree ? "newThread.worktree.hint" : "newThread.worktree.noCommit")}
-      >
-        <span>worktree</span>
-        <Switch
-          checked={worktree !== null}
-          disabled={disabled || (!canCreateWorktree && !worktree)}
-          onCheckedChange={(checked) => props.onWorktree(checked ? {} : null)}
+      {!existing && (worktree || props.onSwitchBranch) ? (
+        <BranchPicker
+          {...props}
+          worktree={worktree}
+          branches={branches}
+          onCreate={!worktree && props.onCreateBranch ? () => setCreating(true) : undefined}
         />
-      </label>
+      ) : null}
+      {props.connection && worktree ? (
+        <Input
+          className="draft-worktree-branch"
+          size="md"
+          aria-label={t("newThread.worktree.branch")}
+          aria-invalid={props.branchErrorId ? true : undefined}
+          aria-describedby={props.branchErrorId}
+          placeholder={t("newThread.worktree.branch")}
+          spellCheck={false}
+          value={worktree.branch ?? ""}
+          maxLength={240}
+          disabled={disabled}
+          onChange={(event) => props.onWorktree({ ...worktree, branch: event.target.value })}
+        />
+      ) : null}
+      {!props.connection ? (
+        <label className="draft-worktree">
+          <span>{t("worktree.label")}</span>
+          <Switch
+            checked={worktree !== null}
+            disabled={
+              disabled ||
+              (!worktree &&
+                !branches.head &&
+                !branches.localBranches.length &&
+                !branches.remoteBranches.length)
+            }
+            onCheckedChange={(checked) => props.onWorktree(checked ? {} : null)}
+          />
+        </label>
+      ) : null}
       {creating && props.onCreateBranch ? (
         <CreateBranchDialog onSave={props.onCreateBranch} onClose={() => setCreating(false)} />
       ) : null}
@@ -71,12 +120,15 @@ function BranchPicker({
   onSwitchBranch,
   onWorktree,
   onCreate,
-}: Pick<Props, "worktree" | "disabled" | "onOpenBranches" | "onSwitchBranch" | "onWorktree"> & {
+}: Pick<BranchControls, "disabled" | "onOpenBranches" | "onSwitchBranch"> & {
+  onWorktree: (worktree: WorktreeStart) => void
+  worktree: WorktreeStart | null
   branches: GitBranches
   onCreate?: (() => void) | undefined
 }) {
   const { t } = useLocale()
   const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState("")
   const input = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLDivElement>(null)
   const detached = t("newThread.branch.detached")
@@ -89,11 +141,13 @@ function BranchPicker({
   const headLabel = t("newThread.branch.head").replace("{branch}", currentLabel)
   const labelOf = (ref: string) =>
     ref === CURRENT_HEAD ? headLabel : ref.replace(/^refs\/(heads|remotes)\//, "")
+  const commit = worktree && /^[a-f0-9]{7,64}$/i.test(query.trim()) ? query.trim() : null
   const localBranches = [...branches.localBranches].sort(
     (left, right) =>
       Number(right === branches.currentBranch) - Number(left === branches.currentBranch),
   )
   const groups = [
+    ...(commit ? [{ label: t("newThread.branch.commit"), items: [commit] }] : []),
     ...(worktree && branches.head ? [{ label: "", items: [CURRENT_HEAD] }] : []),
     {
       label: worktree ? t("newThread.branch.local") : "",
@@ -109,11 +163,14 @@ function BranchPicker({
       : []),
   ].filter((group) => group.items.length > 0)
   const label = worktree?.baseRef
-    ? labelOf(worktree.baseRef)
+    ? worktree.baseRef === CURRENT_HEAD
+      ? currentLabel
+      : labelOf(worktree.baseRef)
     : worktree && !branches.head
       ? t("newThread.branch.pickBase")
       : currentLabel
   const action = t(worktree ? "newThread.branch.base" : "newThread.branch.switch")
+  const search = t(worktree ? "newThread.branch.searchBase" : "newThread.branch.search")
 
   useEffect(() => {
     if (open)
@@ -122,7 +179,7 @@ function BranchPicker({
 
   function pick(ref: string) {
     setOpen(false)
-    if (worktree) onWorktree(ref === CURRENT_HEAD ? {} : { baseRef: ref })
+    if (worktree) onWorktree({ ...worktree, baseRef: ref })
     else if (ref !== selected) onSwitchBranch?.(labelOf(ref))
   }
 
@@ -131,6 +188,7 @@ function BranchPicker({
       open={open}
       onOpenChange={(next) => {
         setOpen(next)
+        setQuery("")
         if (next) onOpenBranches()
       }}
     >
@@ -159,9 +217,10 @@ function BranchPicker({
                     <Autocomplete.Input
                       ref={input}
                       type="search"
-                      aria-label={t("newThread.branch.search")}
-                      placeholder={t("newThread.branch.search")}
+                      aria-label={search}
+                      placeholder={search}
                       spellCheck={false}
+                      onChange={(event) => setQuery(event.target.value)}
                     />
                   </Autocomplete.InputGroup>
                 </div>
@@ -209,17 +268,19 @@ function BranchPicker({
               <p className="draft-branch-note">{t("newThread.worktree.baseHint")}</p>
             ) : onCreate ? (
               <div className="draft-branch-footer">
-                <button
+                <Button
                   type="button"
-                  className="menu-item draft-branch-create"
+                  size="lg"
+                  variant="ghost"
+                  className="draft-branch-create"
                   onClick={() => {
                     setOpen(false)
                     onCreate()
                   }}
                 >
-                  <GitBranchPlus className="ic ic-sm" aria-hidden="true" />
+                  <GitBranchPlus className="ic" aria-hidden="true" />
                   {t("newThread.branch.create")}
-                </button>
+                </Button>
               </div>
             ) : null}
           </Popover.Popup>
@@ -237,7 +298,6 @@ function CreateBranchDialog({
   onClose: () => void
 }) {
   const { t } = useLocale()
-  const id = useId()
   const input = useRef<HTMLInputElement>(null)
   const [name, setName] = useState("")
   const [error, setError] = useState<string | null>(null)
@@ -253,7 +313,12 @@ function CreateBranchDialog({
       await onSave(value)
       onClose()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      const failure = toHostError(cause)
+      setError(
+        failure.code === "GIT_INVALID_BRANCH_NAME"
+          ? t("hostError.GIT_INVALID_BRANCH_NAME")
+          : failure.message,
+      )
       setSaving(false)
     }
   }
@@ -279,25 +344,25 @@ function CreateBranchDialog({
           }}
         >
           <Dialog.Body>
-            <div className="field">
-              <label htmlFor={id}>{t("newThread.branch.name")}</label>
+            <Field.Root invalid={error !== null}>
+              <Field.Label>{t("newThread.branch.name")}</Field.Label>
               <Input
                 size="xl"
-                id={id}
                 ref={input}
                 value={name}
                 spellCheck={false}
                 maxLength={240}
                 placeholder={t("newThread.branch.namePlaceholder")}
                 disabled={saving}
-                onChange={(event) => setName(event.target.value)}
+                onChange={(event) => {
+                  setName(event.target.value)
+                  setError(null)
+                }}
               />
-            </div>
-            {error ? (
-              <p role="alert" className="error-text">
+              <Field.Error role="alert" match={error !== null}>
                 {error}
-              </p>
-            ) : null}
+              </Field.Error>
+            </Field.Root>
           </Dialog.Body>
           <Dialog.Footer>
             <Button size="lg" type="button" variant="ghost" onClick={onClose} disabled={saving}>

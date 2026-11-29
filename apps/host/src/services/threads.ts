@@ -20,11 +20,13 @@ export const THREAD_ACTIVITY = new Set<ThreadEvent["type"]>([
   "run.interrupted",
 ])
 
-/** 会话的行带上最近一次 run 的状态和结束时间；runs 按时间先后插入，rowid 最大的就是最近一次。 */
+/** 会话的行带上最近一次 run 与活动 worktree；runs 按时间先后插入，rowid 最大的就是最近一次。 */
 const SELECT_THREAD = `
-  SELECT t.*, r.id AS run_id, r.status AS run_status, r.completed_at AS run_completed_at
+  SELECT t.*, r.id AS run_id, r.status AS run_status, r.completed_at AS run_completed_at,
+    w.branch AS worktree_branch, w.path AS worktree_path
   FROM threads t
-  LEFT JOIN runs r ON r.rowid = (SELECT MAX(rowid) FROM runs WHERE thread_id = t.id)`
+  LEFT JOIN runs r ON r.rowid = (SELECT MAX(rowid) FROM runs WHERE thread_id = t.id)
+  LEFT JOIN worktrees w ON w.id = t.worktree_id AND w.status <> 'deleted'`
 
 /** run 的状态到会话状态；等回答和等审批一样是在等用户。 */
 const STATUS_OF_RUN: Record<RunStatus, ThreadStatus> = {
@@ -266,7 +268,6 @@ export const apply: ThreadsPlugin = (ctx) => {
           ctx.storage.db.prepare(`DELETE FROM runs WHERE thread_id = ?`).run(id)
           ctx.storage.db.prepare(`DELETE FROM agent_sessions WHERE thread_id = ?`).run(id)
           ctx.storage.db.prepare(`DELETE FROM checkpoints WHERE thread_id = ?`).run(id)
-          ctx.storage.db.prepare(`DELETE FROM worktrees WHERE thread_id = ?`).run(id)
           ctx.storage.db.prepare(`DELETE FROM thread_events WHERE thread_id = ?`).run(id)
           ctx.storage.db.prepare(`DELETE FROM thread_items WHERE thread_id = ?`).run(id)
           ctx.storage.db.prepare(`DELETE FROM thread_handoffs WHERE thread_id = ?`).run(id)
@@ -278,15 +279,20 @@ export const apply: ThreadsPlugin = (ctx) => {
     markRead(threadId, read) {
       const thread = service.get(threadId)
       if (!thread?.readTarget) return thread
-      if (read) updateReadState.run(thread.readTarget.runId, new Date().toISOString(), 0, null, threadId)
+      if (read)
+        updateReadState.run(thread.readTarget.runId, new Date().toISOString(), 0, null, threadId)
       else updateReadState.run(null, null, 1, thread.readTarget.runId, threadId)
       return service.get(threadId)
     },
     acknowledgeRead(threadId, target) {
       return ctx.storage.db.transaction(() => {
         const thread = service.get(threadId)
-        if (!thread?.unread || thread.readTarget?.runId !== target.runId ||
-            thread.readTarget.revision !== target.revision) return thread
+        if (
+          !thread?.unread ||
+          thread.readTarget?.runId !== target.runId ||
+          thread.readTarget.revision !== target.revision
+        )
+          return thread
         updateReadState.run(target.runId, new Date().toISOString(), 0, null, threadId)
         return service.get(threadId)
       })()
@@ -349,9 +355,17 @@ function mapThread(row: unknown): Thread {
   const manualUnread = value.manual_unread_run_id
     ? { runId: value.manual_unread_run_id, revision: Number(value.read_revision) }
     : undefined
-  const readTarget = endedAt && value.run_id
-    ? { runId: value.run_id, revision: manualUnread?.runId === value.run_id ? manualUnread.revision : 0 }
-    : undefined
+  const readTarget =
+    endedAt && value.run_id
+      ? {
+          runId: value.run_id,
+          revision: manualUnread?.runId === value.run_id ? manualUnread.revision : 0,
+        }
+      : undefined
+  const worktreeId = value.worktree_id ?? null
+  const worktreeBranch = worktreeId
+    ? (value.worktree_branch ?? value.worktree_path?.split(/[\\/]/).at(-1) ?? null)
+    : null
   return {
     id: value.id!,
     projectId: value.project_id!,
@@ -373,5 +387,7 @@ function mapThread(row: unknown): Thread {
     unread: readTarget !== undefined && value.read_run_id !== readTarget.runId,
     ...(readTarget ? { readTarget } : {}),
     ...(manualUnread ? { manualUnread } : {}),
+    ...(worktreeId ? { worktreeId } : {}),
+    ...(worktreeBranch ? { worktreeBranch } : {}),
   }
 }

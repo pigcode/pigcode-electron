@@ -39,6 +39,7 @@ export interface GitBranches {
   head: string | null
   localBranches: string[]
   remoteBranches: string[]
+  defaultBaseRef?: string
 }
 
 /** 终端在窗口里的打开位置：底部抽屉或右侧 Workbench；页面刷新后据此还原到原位置。 */
@@ -128,22 +129,27 @@ export const commandSchemas = {
   "project.remove": z.object({ projectId: z.string().min(1) }),
   /** 项目根目录里的文件（相对路径）；新会话草稿还没有会话时，输入框的 @ 引用用它。 */
   "project.files": z.object({ projectId: z.string().min(1) }),
-  "thread.create": z.object({
-    projectId: z.string().min(1),
-    title: z.string().min(1).default("New thread"),
-    agentId: z.string().min(1).default("fake"),
-    /** 用这个 Agent 的哪个实例；缺省时用默认实例。 */
-    instanceId: z.string().min(1).optional(),
-    /** 在这个主会话下添加子代理；子代理继承主会话的项目、工作目录与最近的对话摘要。 */
-    parentThreadId: z.string().min(1).optional(),
-    /** 新会话草稿里选好的模型；缺省用 agent 的默认模型。 */
-    modelId: z.string().min(1).optional(),
-    /** 新会话草稿里选好的权限模式；缺省是 workspace-write。 */
-    permissionMode: permissionModeSchema.optional(),
-    planMode: z.boolean().optional(),
-    /** 新会话在独立 worktree 中启动；没有 baseRef 时使用项目当前 HEAD。 */
-    worktree: worktreeStartSchema.optional(),
-  }),
+  "thread.create": z
+    .object({
+      projectId: z.string().min(1),
+      title: z.string().min(1).default("New thread"),
+      agentId: z.string().min(1).default("fake"),
+      /** 用这个 Agent 的哪个实例；缺省时用默认实例。 */
+      instanceId: z.string().min(1).optional(),
+      /** 在这个主会话下添加子代理；子代理继承主会话的项目、工作目录与最近的对话摘要。 */
+      parentThreadId: z.string().min(1).optional(),
+      /** 新会话草稿里选好的模型；缺省用 agent 的默认模型。 */
+      modelId: z.string().min(1).optional(),
+      /** 新会话草稿里选好的权限模式；缺省是 workspace-write。 */
+      permissionMode: permissionModeSchema.optional(),
+      planMode: z.boolean().optional(),
+      /** 新会话在独立 worktree 中启动；没有 baseRef 时使用项目当前 HEAD。 */
+      worktree: worktreeStartSchema.optional(),
+      /** 使用此主机上该项目的已有 worktree。 */
+      worktreeId: z.string().min(1).optional(),
+      requestId: z.uuid().optional(),
+    })
+    .refine((value) => !(value.worktree && value.worktreeId), "Choose one worktree target"),
   "thread.list": z.object({ projectId: z.string().min(1).optional() }),
   "thread.rename": z.object({
     threadId: z.string().min(1),
@@ -398,7 +404,14 @@ export const commandSchemas = {
   "worktree.list": z.object({ threadId: z.string().min(1) }),
   "worktree.create": z.object({ threadId: z.string().min(1) }),
   "worktree.switch": z.object({ threadId: z.string().min(1), path: z.string().min(1) }),
+  "worktree.useProjectDirectory": z.object({ threadId: z.string().min(1) }),
   "worktree.remove": z.object({ threadId: z.string().min(1) }),
+  "project.worktree.list": z.object({ projectId: z.string().min(1) }),
+  "project.worktree.create": worktreeStartSchema.extend({ projectId: z.string().min(1) }),
+  "project.worktree.remove": z.object({
+    projectId: z.string().min(1),
+    worktreeId: z.string().min(1),
+  }),
   /** 会话里开终端传 threadId；新会话草稿里传草稿的 projectId，终端开在项目根目录。 */
   "terminal.open": scoped({
     cols: z.number().int().positive(),

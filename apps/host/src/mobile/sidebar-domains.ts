@@ -27,7 +27,11 @@ import { MobileMentionCommands, mobileMentionRequests } from "./mentions"
 import { fingerprint, type PairedDevices } from "./paired-devices"
 import { MobilePreview, mobilePreviewRequests } from "./preview"
 import { MobilePluginManage, mobilePluginRequests } from "./plugin-manage"
-import { MobileProjectManage, mobileProjectRequests } from "./project-manage"
+import {
+  MobileProjectManage,
+  mobileProjectRequests,
+  mobileProjectWorktreeRequests,
+} from "./project-manage"
 import { MobileRequestCommands, mobileRequestCommands } from "./request-commands"
 import { mobileParams as params } from "./request-error"
 import { MobileRunChanges, mobileRunChangesRequests } from "./run-changes"
@@ -116,6 +120,7 @@ export class MobileDomainRouter {
       this.receipts,
       canComposer,
       canAttachments,
+      session.features.includes("projects.worktrees"),
     )
     this.requests = new MobileRequestCommands(
       ctx,
@@ -144,7 +149,9 @@ export class MobileDomainRouter {
     this.mentions = new MobileMentionCommands(ctx, requirePairedDevice)
     this.attachments = new MobileAttachments(ctx, session.deviceKey, requirePairedDevice)
     this.workbench = new MobileWorkbench(ctx, requirePairedDevice)
-    this.workbenchWrite = new MobileWorkbenchWrite(ctx, session.deviceKey, requirePairedDevice)
+    this.workbenchWrite = new MobileWorkbenchWrite(ctx, session.deviceKey, requirePairedDevice, {
+      supportsProjectWorktrees: session.features.includes("projects.worktrees"),
+    })
     this.preview = new MobilePreview(ctx, session.deviceKey, requirePairedDevice)
     this.terminal = new MobileTerminalSession(
       ctx,
@@ -234,6 +241,12 @@ export class MobileDomainRouter {
     if (
       this.session.features.includes("projects.manage") &&
       mobileProjectRequests.has(request.method)
+    ) {
+      return this.projectManage.dispatch(request)
+    }
+    if (
+      this.session.features.includes("projects.worktrees") &&
+      mobileProjectWorktreeRequests.has(request.method)
     ) {
       return this.projectManage.dispatch(request)
     }

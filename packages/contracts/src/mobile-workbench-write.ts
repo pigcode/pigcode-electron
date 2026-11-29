@@ -29,6 +29,7 @@ export const mobileWorkbenchWriteMethods = {
   worktreeList: "mobile.worktree.list",
   worktreeCreate: "mobile.worktree.create",
   worktreeSwitch: "mobile.worktree.switch",
+  worktreeUseProjectDirectory: "mobile.worktree.useProjectDirectory",
   worktreeRemove: "mobile.worktree.remove",
   checkpointList: "mobile.checkpoint.list",
   checkpointCreate: "mobile.checkpoint.create",
@@ -181,6 +182,7 @@ export const mobileWorktreeListParams = z.strictObject({
 export const mobileWorktreeListResult = z.strictObject({
   worktrees: z.array(mobileWorktreeItem),
   mainActive: z.boolean(),
+  canRemoveActive: z.literal(false).optional(),
 })
 
 export const mobileWorktreeCreateParams = z.strictObject({

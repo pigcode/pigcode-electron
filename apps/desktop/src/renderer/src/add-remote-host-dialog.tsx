@@ -1,5 +1,6 @@
 /** 「添加远程主机」弹窗：支持粘贴桌面端配对链接（`pigcode://pair?...`）与无头服务端命令行接入指引。 */
 import { useEffect, useId, useRef, useState, type FormEvent } from "react"
+import { Check, Copy } from "lucide-react"
 import type { HostBadgeColor, HostOutboundPairingStatus } from "@pigcode/contracts"
 import {
   Button,
@@ -109,7 +110,11 @@ export function AddRemoteHostDialog({
             </Tabs.List>
 
             <Tabs.Panel value="paste">
-              <form id="add-remote-host-form" onSubmit={(event) => void submitPairing(event)}>
+              <form
+                id="add-remote-host-form"
+                className="host-dialog-form"
+                onSubmit={(event) => void submitPairing(event)}
+              >
                 <div className="field">
                   <label htmlFor={linkId} className="label">
                     {t("settings.remoteHosts.add.linkLabel")}
@@ -163,10 +168,14 @@ export function AddRemoteHostDialog({
                   </div>
                 </div>
                 {pairingState.state === "verify" && pairingState.verificationCode ? (
-                  <div className="host-notice-banner" role="status">
-                    <div>
-                      <strong>{t("settings.remoteHosts.add.verifyTitle")}</strong>
-                      <p className="muted">{t("settings.remoteHosts.add.verifyHint")}</p>
+                  <div className="host-verify-card" role="status">
+                    <div className="host-verify-copy">
+                      <span className="host-verify-title">
+                        {t("settings.remoteHosts.add.verifyTitle")}
+                      </span>
+                      <span className="host-verify-hint">
+                        {t("settings.remoteHosts.add.verifyHint")}
+                      </span>
                     </div>
                     <span className="host-verify-digits">{pairingState.verificationCode}</span>
                   </div>
@@ -180,18 +189,26 @@ export function AddRemoteHostDialog({
             </Tabs.Panel>
 
             <Tabs.Panel value="cli">
-              <div className="field">
+              <div className="host-dialog-cli">
                 <p className="muted">{t("settings.remoteHosts.add.cliDesc")}</p>
                 <pre className="host-cli-code">{HEADLESS_INSTALL_GUIDE}</pre>
+                <div className="host-dialog-cli-actions">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() =>
+                      void copyText(HEADLESS_INSTALL_GUIDE).then(() => setCliCopied(true))
+                    }
+                  >
+                    {cliCopied ? (
+                      <Check className="ic ic-sm" aria-hidden="true" />
+                    ) : (
+                      <Copy className="ic ic-sm" aria-hidden="true" />
+                    )}
+                    {cliCopied ? t("hosts.copiedCommands") : t("hosts.copyCommands")}
+                  </Button>
+                </div>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() => void copyText(HEADLESS_INSTALL_GUIDE).then(() => setCliCopied(true))}
-              >
-                {cliCopied ? t("settings.remoteHosts.share.copied") : t("openIn.copyPath")}
-              </Button>
             </Tabs.Panel>
           </Dialog.Body>
           <Dialog.Footer>

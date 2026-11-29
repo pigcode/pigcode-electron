@@ -327,7 +327,7 @@ export function apply(ctx: Context, config: AgentRunConfig = {}): void {
       const options: StartRunOptions = { ...runOptions, admission: mobileAdmission }
       let prepared!: ReturnType<typeof prepare>
       const publish = ctx.sessions.stageEvents(() => {
-        const { threadId: id, projectId, agentId, modelId, ...initial } = selection
+        const { threadId: id, projectId, agentId, modelId, bindWorktree, ...initial } = selection
         const matched = agents
           .instances(agentId)
           .find(({ instanceId, enabled }) => enabled && instanceId === initial.instanceId)
@@ -344,6 +344,7 @@ export function apply(ctx: Context, config: AgentRunConfig = {}): void {
           ...initial,
           modelId: modelId ?? undefined,
         })
+        bindWorktree?.()
         appendThreadCreated(ctx, thread)
         prepared = prepare(thread, text, undefined, options)
         writeRunAdmission(ctx, runs, thread, prepared.entry, prepared.queued, options, append)

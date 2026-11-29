@@ -122,8 +122,8 @@ export function ThreadStatusMark({
 }
 
 /**
- * 一行会话：状态点、标题、agent 图标与更新时间，可选的第二行（按时间分组时的项目名）；
- * 按住 ⌘/Ctrl 时右侧换成快捷键。
+ * Orca 风格双层工作区会话卡：左列状态轨道对齐标题行，第一行全宽标题 + 更新时间（按住 ⌘/Ctrl 切换快捷键），
+ * 第二行平铺静谧主机胶囊、Agent 标识与（按时间/状态分组时的）所属项目名。
  */
 export function ThreadRow({
   thread,
@@ -131,6 +131,7 @@ export function ThreadRow({
   status,
   detail,
   hostBadge,
+  worktree,
   offline = false,
   description,
   showTime = true,
@@ -144,11 +145,13 @@ export function ThreadRow({
   active: boolean
   status: ThreadStatus
   detail: ReactNode
-  /** 多主机混排时显示的主机识别标签。 */
+  /** 多主机时显示的主机识别标签。 */
   hostBadge?: ReactNode | undefined
+  /** 绑定独立 Git worktree 时显示的分支标识。 */
+  worktree?: ReactNode | undefined
   /** 所属主机当前离线，仅只读预览缓存内容。 */
   offline?: boolean | undefined
-  /** 标题下面的第二行。 */
+  /** 非项目分组时显示的所属项目名。 */
   description?: ReactNode
   showTime?: boolean
   shortcut: string | null
@@ -174,44 +177,51 @@ export function ThreadRow({
       />
     )
   }
+  const hasMetaRow = Boolean(hostBadge || worktree || detail || description)
   return (
     <RowMenu actions={actions}>
-      <ListRow
-        render={<button type="button" />}
-        className={active ? "sess is-active" : "sess"}
-        selected={active}
+      <button
+        type="button"
+        className={active ? "list-row sess is-active" : "list-row sess"}
+        data-interactive=""
+        data-selected={active ? "" : undefined}
         aria-current={active ? "page" : undefined}
         data-status={status}
         data-unread={unread ? "" : undefined}
         data-archived={thread.archivedAt !== null ? "" : undefined}
         data-offline={offline ? "" : undefined}
         onClick={onOpen}
-        leading={
-          <>
-            {mark}
-            {statusKey ? <span className="sr-only">{t(statusKey)}</span> : null}
-            {unread ? <span className="sr-only">{t("sidebar.status.unread")}</span> : null}
-          </>
-        }
-        title={thread.title}
-        titleProps={{ className: "sess-title", title: thread.title }}
-        description={description}
-        meta={
-          shortcut ? (
-            <kbd className="sess-kbd">{shortcut}</kbd>
-          ) : (
-            <>
+      >
+        <span className="list-row-leading sess-lane">
+          {mark}
+          {statusKey ? <span className="sr-only">{t(statusKey)}</span> : null}
+          {unread ? <span className="sr-only">{t("sidebar.status.unread")}</span> : null}
+        </span>
+        <span className="sess-body">
+          <span className="sess-head">
+            <span className="list-row-title sess-title" title={thread.title}>
+              {thread.title}
+            </span>
+            {shortcut ? (
+              <kbd className="sess-kbd">{shortcut}</kbd>
+            ) : showTime ? (
+              <time dateTime={thread.updatedAt}>
+                {formatRelativeTime(thread.updatedAt, locale, now)}
+              </time>
+            ) : null}
+          </span>
+          {hasMetaRow ? (
+            <span className="sess-meta">
               {hostBadge}
+              {worktree}
               {detail}
-              {showTime ? (
-                <time dateTime={thread.updatedAt}>
-                  {formatRelativeTime(thread.updatedAt, locale, now)}
-                </time>
+              {description ? (
+                <span className="list-row-desc sess-project">{description}</span>
               ) : null}
-            </>
-          )
-        }
-      />
+            </span>
+          ) : null}
+        </span>
+      </button>
     </RowMenu>
   )
 }

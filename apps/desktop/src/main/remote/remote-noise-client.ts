@@ -97,23 +97,33 @@ async function openRawWebSocket(
     activeCloseHandler?.()
   }
 
-  const onAbort = () => closeSocket()
-  signal.addEventListener("abort", onAbort, { once: true })
+  let onAbort = () => closeSocket()
 
   await new Promise<void>((resolveOpen, rejectOpen) => {
-    const timer = setTimeout(() => {
-      rejectOpen(new RemoteConnectError("unreachable", `timed out connecting to ${url}`))
+    let settled = false
+    const finish = (error?: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (error) rejectOpen(error)
+      else resolveOpen()
+    }
+    const fail = (error: Error) => {
+      finish(error)
       closeSocket()
-    }, HANDSHAKE_TIMEOUT_MS)
+    }
+    onAbort = () => fail(new RemoteConnectError("aborted", "connection aborted"))
+    signal.addEventListener("abort", onAbort, { once: true })
+
+    const timer = setTimeout(
+      () => fail(new RemoteConnectError("unreachable", `timed out connecting to ${url}`)),
+      HANDSHAKE_TIMEOUT_MS,
+    )
 
     let joined = !relayJoin
 
     ws.addEventListener("open", () => {
-      if (!relayJoin) {
-        clearTimeout(timer)
-        resolveOpen()
-        return
-      }
+      if (!relayJoin) return finish()
       ws.send(
         JSON.stringify({
           type: "relay.phone",
@@ -127,58 +137,49 @@ async function openRawWebSocket(
     ws.addEventListener("message", ({ data }) => {
       if (closed) return
       if (!joined && typeof data === "string") {
-        clearTimeout(timer)
         try {
           const admission = relayAdmissionSchema.parse(JSON.parse(data))
           if (admission.status !== "ok") {
             const code =
-              admission.status === "offline"
-                ? "offline"
-                : admission.status === "busy"
-                  ? "busy"
-                  : admission.status === "token-rejected"
-                    ? "token-rejected"
-                    : "incompatible"
-            rejectOpen(new RemoteConnectError(code, `relay rejected client: ${admission.status}`))
-            closeSocket()
-            return
+              admission.status === "offline" ||
+              admission.status === "busy" ||
+              admission.status === "token-rejected"
+                ? admission.status
+                : "incompatible"
+            return fail(new RemoteConnectError(code, `relay rejected client: ${admission.status}`))
           }
           joined = true
-          resolveOpen()
+          finish()
         } catch (error) {
-          rejectOpen(
+          fail(
             error instanceof Error
               ? error
               : new RemoteConnectError("incompatible", "invalid relay admission"),
           )
-          closeSocket()
         }
         return
       }
 
       if (data instanceof ArrayBuffer) {
         const buf = Buffer.from(data)
-        if (activeBinaryHandler) {
-          activeBinaryHandler(buf)
-          return
-        }
+        if (activeBinaryHandler) return activeBinaryHandler(buf)
         const waiter = waiters.shift()
         if (waiter) waiter.resolve(buf)
         else queue.push(buf)
       }
     })
 
-    ws.addEventListener("error", () => {
-      clearTimeout(timer)
-      if (!joined) rejectOpen(new RemoteConnectError("unreachable", `failed connecting to ${url}`))
-      closeSocket()
-    })
-
-    ws.addEventListener("close", () => {
-      clearTimeout(timer)
-      if (!joined) rejectOpen(new RemoteConnectError("offline", `relay connection closed`))
-      closeSocket()
-    })
+    ws.addEventListener("error", () =>
+      fail(new RemoteConnectError("unreachable", `failed connecting to ${url}`)),
+    )
+    ws.addEventListener("close", () =>
+      fail(
+        new RemoteConnectError(
+          relayJoin ? "offline" : "unreachable",
+          relayJoin ? "relay connection closed" : `connection closed before opening ${url}`,
+        ),
+      ),
+    )
   }).finally(() => {
     signal.removeEventListener("abort", onAbort)
   })

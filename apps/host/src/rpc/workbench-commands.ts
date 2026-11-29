@@ -33,7 +33,11 @@ export const WORKBENCH_COMMANDS = new Set<CommandMethod>([
   "worktree.list",
   "worktree.create",
   "worktree.switch",
+  "worktree.useProjectDirectory",
   "worktree.remove",
+  "project.worktree.list",
+  "project.worktree.create",
+  "project.worktree.remove",
 ])
 
 /**
@@ -52,6 +56,7 @@ export async function dispatchWorkbenchCommand(
   ctx: Context,
   command: CommandMethod,
   parsed: unknown,
+  changed?: (threadId: string) => void,
 ): Promise<unknown> {
   switch (command) {
     case "workspace.tree":
@@ -153,14 +158,41 @@ export async function dispatchWorkbenchCommand(
     }
     case "worktree.list":
       return ctx.worktrees.list((parsed as { threadId: string }).threadId)
-    case "worktree.create":
-      return ctx.worktrees.create((parsed as { threadId: string }).threadId)
+    case "worktree.create": {
+      const threadId = (parsed as { threadId: string }).threadId
+      const created = await ctx.worktrees.create(threadId)
+      changed?.(threadId)
+      return created
+    }
     case "worktree.switch": {
       const value = parsed as { threadId: string; path: string }
-      return ctx.worktrees.switch(value.threadId, value.path)
+      const switched = await ctx.worktrees.switch(value.threadId, value.path)
+      changed?.(value.threadId)
+      return switched
     }
-    case "worktree.remove":
-      return ctx.worktrees.remove((parsed as { threadId: string }).threadId)
+    case "worktree.useProjectDirectory": {
+      const threadId = (parsed as CommandParams<"worktree.useProjectDirectory">).threadId
+      ctx.worktrees.useProjectDirectory(threadId)
+      changed?.(threadId)
+      return { ok: true }
+    }
+    case "worktree.remove": {
+      const threadId = (parsed as { threadId: string }).threadId
+      await ctx.worktrees.remove(threadId)
+      changed?.(threadId)
+      return undefined
+    }
+    case "project.worktree.list":
+      return ctx.worktrees.listProject((parsed as CommandParams<"project.worktree.list">).projectId)
+    case "project.worktree.create": {
+      const { projectId, ...start } = parsed as CommandParams<"project.worktree.create">
+      return ctx.worktrees.createProject(projectId, start)
+    }
+    case "project.worktree.remove": {
+      const { projectId, worktreeId } = parsed as CommandParams<"project.worktree.remove">
+      await ctx.worktrees.removeProjectWorktree(projectId, worktreeId)
+      return { ok: true }
+    }
     default:
       throw new Error(`unsupported method: ${command}`)
   }

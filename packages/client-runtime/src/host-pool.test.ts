@@ -129,4 +129,52 @@ describe("HostPool", () => {
     // Offline host falls back to online default ("local") for new targets.
     expect(pool2.resolveTargetHostId("nas-1")).toBe("local")
   })
+
+  it("groups same-named projects across hosts into a single logical project with per-host bindings", () => {
+    const localStore = new AppStore({ schedule: (fn) => fn() })
+    const localConn = new Connection({
+      onEvent: () => {},
+      onDelta: () => {},
+      onStatus: (status) => localStore.update({ status }),
+    })
+    const pool = new HostPool({
+      localConnection: localConn,
+      localStore,
+      localName: "Studio Mac",
+      storage: makeStorage(),
+    })
+    localStore.update({
+      status: "connected",
+      projects: [makeProject("p-local", "Pigcode")],
+    })
+    pool.syncRemoteHosts([
+      {
+        id: "linux-1",
+        name: "Lab Linux",
+        hostKey: "L".repeat(43),
+        kind: "headless",
+        badgeColor: "green",
+        status: "connected",
+        channel: "lan",
+        latencyMs: 5,
+        lanAddresses: [],
+        relayAddress: null,
+        lastConnectedAt: 1_700_000_000_000,
+        lastError: null,
+      },
+    ])
+    pool.slot("linux-1").store.update({
+      status: "connected",
+      projects: [makeProject("p-remote", " pigcode "), makeProject("p-api", "api-server")],
+    })
+
+    const logical = pool.logicalProjects()
+    expect(logical).toHaveLength(2)
+    expect(logical[0]?.key).toBe("pigcode")
+    expect(logical[0]?.primary.host.id).toBe("local")
+    expect(Object.keys(logical[0]?.bindings ?? {})).toEqual(["local", "linux-1"])
+    expect(logical[0]?.hosts.map((h) => h.id)).toEqual(["local", "linux-1"])
+    expect(logical[1]?.key).toBe("api-server")
+    expect(logical[1]?.primary.host.id).toBe("linux-1")
+  })
 })

@@ -102,11 +102,12 @@
   overflow-y: auto;
 }
 
-.composer-frame-bar:has(.draft-branch) {
+.composer-frame-bar:has(.draft-workspace) {
+  flex-wrap: wrap;
   gap: var(--space-1);
   padding: var(--space-3) var(--space-4);
 }
-.composer-frame-bar:has(.draft-branch) .draft-project {
+.composer-frame-bar:has(.draft-workspace) .draft-project {
   max-width: 35%;
 }
 .draft-workspace-divider {
@@ -116,48 +117,57 @@
   margin-inline: var(--space-2);
   background: var(--border);
 }
-.composer-frame-bar .draft-branch {
+.composer-frame-bar :is(.draft-branch, .draft-workspace) {
   max-width: min(230px, 42%);
   color: var(--muted);
 }
-.composer-frame-bar .draft-branch:hover,
-.composer-frame-bar .draft-branch[aria-expanded="true"] {
+.composer-frame-bar :is(.draft-branch, .draft-workspace):is(:hover, [aria-expanded="true"]) {
   color: var(--fg);
 }
 .composer-frame-bar .draft-project > .ic,
-.composer-frame-bar .draft-branch > .ic {
+.composer-frame-bar .draft-branch > .ic,
+.composer-frame-bar .draft-workspace > .ic {
   flex: none;
 }
-.composer-frame-bar .draft-worktree {
+.composer-frame-bar .draft-worktree-branch {
+  width: min(var(--agent-control-w), 100%);
+}
+.draft-worktree {
   display: flex;
   align-items: center;
   gap: var(--space-4);
-  flex: none;
   margin-left: auto;
-  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-5);
+  padding-inline: var(--space-3);
   color: var(--muted);
   font-size: var(--fs-sm);
-  cursor: pointer;
-  transition: color var(--t-fast);
 }
-.composer-frame-bar .draft-worktree:hover,
-.composer-frame-bar .draft-worktree[data-checked] {
-  color: var(--fg-2);
+.menu-popup.draft-worktree-menu {
+  width: min(var(--dialog-w-sm), calc(100vw - 2 * var(--dialog-inset)));
+  max-height: min(calc(12 * var(--menu-row-h)), var(--available-height, 100vh));
+  overflow-y: auto;
 }
-.composer-frame-bar .draft-worktree:has([data-disabled]) {
-  cursor: default;
-  color: var(--muted);
+.draft-worktree-menu-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
 }
-.draft-worktree .switch {
-  width: var(--control-md);
-  height: calc(var(--control-xs) - var(--space-2));
+.project-worktree-dialog .error-text {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
-.draft-worktree .switch > .switch-thumb {
-  width: var(--space-6);
-  height: var(--space-6);
+.choice-popup.project-worktree-base-menu {
+  width: var(--anchor-width);
 }
-.draft-worktree .switch[aria-checked="true"] > .switch-thumb {
-  transform: translateX(var(--space-6));
+.project-worktree-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+  max-height: calc(6 * var(--row-h-lg));
+  overflow-y: auto;
+  padding: 0;
+  margin: 0;
+  list-style: none;
 }
 .popup.draft-branch-menu {
   display: flex;
@@ -183,12 +193,6 @@
 .draft-branch-group {
   padding: var(--space-4) var(--space-4) var(--space-2);
   color: var(--muted);
-  font-size: var(--fs-sm);
-}
-.draft-branch-list .draft-branch-option {
-  min-height: var(--control-lg);
-  gap: var(--space-4);
-  padding: var(--space-3) var(--space-4);
   font-size: var(--fs-sm);
 }
 .draft-branch-option[aria-current="true"] {
@@ -219,16 +223,9 @@
   padding: var(--space-2) var(--space-3) var(--space-3);
   border-top: var(--hair) solid var(--divider);
 }
-.draft-branch-create {
-  min-height: var(--control-lg);
-  gap: var(--space-4);
-  padding-inline: var(--space-4);
-  color: var(--fg-2);
-  font-size: var(--fs-sm);
-}
-.draft-branch-create:hover,
-.draft-branch-create:focus-visible {
-  background: var(--active);
+.btn.draft-branch-create {
+  width: 100%;
+  justify-content: flex-start;
 }
 .draft-branch-note {
   flex: none;
@@ -249,28 +246,14 @@
   display: none;
 }
 @container new-thread (max-width: 380px) {
-  .composer-frame-bar:has(.draft-branch) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+  .composer-frame-bar:has(.draft-workspace) {
     row-gap: var(--space-2);
-  }
-  .composer-frame-bar:has(.draft-branch) .draft-project {
-    max-width: 100%;
-    justify-self: start;
   }
   .draft-workspace-divider {
     display: none;
   }
-  .composer-frame-bar .draft-worktree {
-    grid-column: 2;
-    grid-row: 1;
-    margin-left: 0;
-  }
-  .composer-frame-bar .draft-branch {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    max-width: 100%;
-    justify-self: start;
+  .composer-frame-bar :is(.draft-branch, .draft-workspace) {
+    max-width: 90%;
   }
 }
 .draft-workspace-status {

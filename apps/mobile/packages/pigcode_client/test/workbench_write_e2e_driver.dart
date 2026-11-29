@@ -73,6 +73,9 @@ Future<void> main() async {
   final rpc = _StdioHostRequests();
   final workbench = MobileWorkbenchCommands(rpc);
   final writer = MobileWorkbenchWriteClient(rpc);
+  final projectWorktrees = MobileProjectWorktreesClient(rpc, supported: true);
+  final drafts = MobileDraftCommands(rpc);
+  final runs = MobileRunCommands(rpc);
 
   Future<void> runCommand(Map<String, dynamic> msg) async {
     final cmdId = msg['cmdId'] as String;
@@ -80,6 +83,41 @@ Future<void> main() async {
     final args = (msg['args'] as Map<String, dynamic>?) ?? const {};
     try {
       switch (action) {
+        case 'projectWorktreeOptions':
+          final result = await projectWorktrees.options(
+            args['projectId'] as String,
+          );
+          _replyCmd(cmdId, data: result.toJson());
+        case 'createProjectWorktree':
+          final result = await projectWorktrees.create(
+            args['projectId'] as String,
+            MobileDraftWorktreeStart.fromJson(
+              args['start'] as Map<String, dynamic>,
+            ),
+          );
+          _replyCmd(cmdId, data: result.toJson());
+        case 'removeProjectWorktree':
+          await projectWorktrees.remove(
+            args['projectId'] as String,
+            args['worktreeId'] as String,
+          );
+          _replyCmd(cmdId, data: {'removed': true});
+        case 'createDraft':
+          final receipt = await drafts.create(
+            MobileDraftCreateParams.fromJson(args),
+          );
+          _replyCmd(cmdId, data: receipt.toJson());
+        case 'lookupDraft':
+          final receipt = await drafts.receipt(args['commandId'] as String);
+          _replyCmd(cmdId, data: receipt?.toJson());
+        case 'startRun':
+          final receipt = await runs.start(MobileStartRunParams.fromJson(args));
+          _replyCmd(cmdId, data: receipt.toJson());
+        case 'useProjectDirectory':
+          await writer.useProjectDirectory(
+            threadId: args['threadId'] as String,
+          );
+          _replyCmd(cmdId, data: {'ok': true});
         case 'readFile':
           final chunk = await workbench.readFile(
             threadId: args['threadId'] as String,

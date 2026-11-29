@@ -55,6 +55,7 @@ export class MobileWorkbenchGitWriter {
   constructor(
     private readonly ctx: Context,
     private readonly requirePairedDevice: () => void,
+    private readonly supportsProjectWorktrees = false,
   ) {}
 
   private requireWorktrees() {
@@ -84,8 +85,16 @@ export class MobileWorkbenchGitWriter {
       branch: item.branch,
       active: activeResolved !== null && resolve(item.path) === activeResolved,
     }))
-    const mainActive = activeResolved === null || !items.some((item) => item.active)
-    return mobileWorktreeListResult.parse({ worktrees: items, mainActive })
+    const mainActive =
+      activeResolved === null ||
+      (!this.supportsProjectWorktrees && !items.some((item) => item.active))
+    return mobileWorktreeListResult.parse({
+      worktrees: items,
+      mainActive,
+      ...(this.supportsProjectWorktrees && list.canRemoveActive === false
+        ? { canRemoveActive: false }
+        : {}),
+    })
   }
 
   async worktreeCreate(params: MobileWorktreeCreateParams): Promise<MobileWorktreeCreateResult> {
@@ -147,6 +156,15 @@ export class MobileWorkbenchGitWriter {
     requireMobileThread(this.ctx, params.threadId)
 
     return mobileWorktreeRemoveResult.parse({ removed: true })
+  }
+
+  useProjectDirectory({ threadId }: MobileWorktreeListParams): { ok: true } {
+    if (!this.supportsProjectWorktrees) throw new MobileRequestError("METHOD_NOT_AVAILABLE")
+    this.requirePairedDevice()
+    requireMobileThread(this.ctx, threadId)
+    assertThreadNotBusy(this.ctx, threadId)
+    this.requireWorktrees().useProjectDirectory(threadId)
+    return { ok: true }
   }
 
   checkpointList(params: MobileCheckpointListParams): MobileCheckpointListResult {

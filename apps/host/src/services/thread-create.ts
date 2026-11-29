@@ -5,6 +5,17 @@ import type { Context } from "cordis"
 import type { CommandParams, Thread } from "@pigcode/contracts"
 import { recordSubagentBrief } from "../agents/switching"
 import { scopeCwd } from "./worktrees"
+import type { PigcodeDatabase } from "../storage/database"
+
+interface CreationReceipt {
+  params: string
+  threadId: string
+}
+
+const pendingCreations = new WeakMap<
+  PigcodeDatabase,
+  Map<string, { params: string; creation: Promise<Thread> }>
+>()
 
 export function appendThreadCreated(ctx: Context, thread: Thread): void {
   const { id, title, parentThreadId, createdAt } = thread
@@ -22,7 +33,37 @@ export async function createThread(
   ctx: Context,
   value: CommandParams<"thread.create">,
 ): Promise<Thread> {
-  const { projectId, title, agentId, parentThreadId, worktree } = value
+  if (!value.requestId) return createOnce(ctx, value)
+  const key = `thread.create:${value.requestId}`
+  const params = JSON.stringify(value)
+  const db = ctx.storage.db
+  const receipt = ctx.storage.receipts.get(key) as CreationReceipt | undefined
+  if (receipt) {
+    if (receipt.params !== params) throw new Error("Thread creation request ID is already in use")
+    const thread = ctx.threads.get(receipt.threadId)
+    if (!thread) throw new Error(`thread not found: ${receipt.threadId}`)
+    return thread
+  }
+  const pending = pendingCreations.get(db) ?? new Map()
+  pendingCreations.set(db, pending)
+  const previous = pending.get(key)
+  if (previous) {
+    if (previous.params !== params) throw new Error("Thread creation request ID is already in use")
+    return previous.creation
+  }
+  const creation = createOnce(ctx, value, (threadId) => {
+    ctx.storage.receipts.insert(key, { params, threadId })
+  }).finally(() => pending.delete(key))
+  pending.set(key, { params, creation })
+  return creation
+}
+
+async function createOnce(
+  ctx: Context,
+  value: CommandParams<"thread.create">,
+  record?: (threadId: string) => void,
+): Promise<Thread> {
+  const { projectId, title, agentId, parentThreadId, worktree, worktreeId } = value
   const parent = parentThreadId ? ctx.threads.get(parentThreadId) : undefined
   const modes = resolveModes(
     modesForAgent(ctx, agentId, value.instanceId),
@@ -32,24 +73,27 @@ export async function createThread(
     },
     agentId,
   )
-  if (parentThreadId && worktree) throw new Error("A sub-agent uses its parent thread's workspace")
-  if (worktree) scopeCwd(ctx, { projectId })
+  if (parentThreadId && (worktree || worktreeId))
+    throw new Error("A sub-agent uses its parent thread's workspace")
+  const attach = worktreeId ? await ctx.worktrees.prepareExisting(projectId, worktreeId) : null
   const id = worktree ? `th_${randomUUID()}` : undefined
   const prepared = worktree && id ? await ctx.worktrees.prepare(projectId, id, worktree) : null
 
   try {
     return ctx.storage.db.transaction(() => {
-      if (prepared) scopeCwd(ctx, { projectId })
+      if (prepared || worktreeId) scopeCwd(ctx, { projectId })
       const thread = ctx.threads.create(projectId, title, agentId, parentThreadId, {
         id,
         instanceId: value.instanceId,
         modelId: value.modelId,
         ...modes,
       })
-      prepared?.persist()
+      prepared?.persist(thread.id)
+      attach?.(thread.id)
       appendThreadCreated(ctx, thread)
       if (parentThreadId) recordSubagentBrief(ctx, thread.id, parentThreadId)
-      return thread
+      record?.(thread.id)
+      return ctx.threads.get(thread.id) ?? thread
     })()
   } catch (error) {
     await prepared?.rollback()

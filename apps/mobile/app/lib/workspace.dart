@@ -11,6 +11,7 @@ import 'manage/manage_utils.dart';
 import 'manage/plugin_manage_screen.dart';
 import 'manage/project_directory_picker_screen.dart';
 import 'manage/project_manage_screen.dart';
+import 'manage/project_worktrees.dart';
 import 'manage/schedule_manage_screen.dart';
 import 'manage/settings_hub_screen.dart';
 import 'mobile_glass.dart';
@@ -19,6 +20,7 @@ import 'mobile_status_dot.dart';
 import 'mobile_surfaces.dart';
 import 'multi_computer_summary.dart';
 import 'new_thread_draft.dart';
+import 'new_thread_draft_state.dart';
 import 'offline_cache.dart';
 import 'preview/preview_tab.dart';
 import 'preview/preview_webview_screen.dart';
@@ -149,6 +151,7 @@ class MobileWorkspace extends ConsumerStatefulWidget {
     this.openReminder,
     this.openShareTarget,
     this.openThreadRequest,
+    this.openDraftTransfer,
     this.liveShare,
     this.onVisibleThread,
     this.onActiveTargetChanged,
@@ -161,6 +164,8 @@ class MobileWorkspace extends ConsumerStatefulWidget {
     this.computers = const [],
     this.selectedComputerKey,
     this.onSelectComputer,
+    this.onSelectDraftHost,
+    this.connectWorktreeHost,
     this.onScanPair,
   });
 
@@ -171,6 +176,7 @@ class MobileWorkspace extends ConsumerStatefulWidget {
   final MobileReminder? openReminder;
   final ShareNavigationRequest? openShareTarget;
   final OpenThreadRequest? openThreadRequest;
+  final DraftHostTransfer? openDraftTransfer;
   final LiveShareInjection? liveShare;
   final ValueChanged<String?>? onVisibleThread;
   final ValueChanged<({String? threadId, bool draftOpen})>?
@@ -189,6 +195,8 @@ class MobileWorkspace extends ConsumerStatefulWidget {
   final List<ComputerSummaryEntry> computers;
   final String? selectedComputerKey;
   final ValueChanged<ComputerProfile>? onSelectComputer;
+  final void Function(ComputerProfile, DraftHostTransfer)? onSelectDraftHost;
+  final Future<MobileConnection> Function(ComputerProfile)? connectWorktreeHost;
   final VoidCallback? onScanPair;
 
   @override
@@ -470,6 +478,20 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     final computer = widget.computer;
     final computerName = connection?.computerName ?? computer?.name ?? '电脑';
     final localDrafts = computer != null && widget.deviceId != null;
+    final manageWorktrees =
+        online && connectionSupportsProjectWorktrees(connection)
+        ? (BuildContext viewContext, MobileProjectSummary project) =>
+              showProjectWorktrees(
+                viewContext,
+                connectionListenable: _connectionNotifier,
+                projectId: project.id,
+                projectName: project.name,
+                computerName: computerName,
+                computerKey: computer?.computerKey,
+                hosts: widget.computers,
+                connectHost: widget.connectWorktreeHost,
+              )
+        : null;
     return WorkspaceView(
       snapshot: _lastSidebar,
       online: online,
@@ -545,6 +567,7 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
         );
       },
       initialMenuOpen: widget.initialMenuOpen,
+      initialDraftOpen: widget.openDraftTransfer != null,
       onSettings: () {
         unawaited(
           SettingsHubScreen.open(
@@ -635,6 +658,7 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
               }
             }
           : null,
+      onManageWorktrees: manageWorktrees,
       onOpenTerminal: canOpenTerminal
           ? (context, thread) {
               if (connection == null) return;
@@ -706,6 +730,28 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
                   online: draftLink != null,
                   projectId: projectId,
                   fallbackProjectId: fallbackProjectId,
+                  hosts: widget.computers,
+                  transfer: widget.openDraftTransfer,
+                  onSelectHost: widget.onSelectDraftHost == null
+                      ? null
+                      : (entry, transfer) => widget.onSelectDraftHost?.call(
+                          entry.profile,
+                          transfer,
+                        ),
+                  onManageWorktrees: manageWorktrees,
+                  onBindProject: canManageProjects
+                      ? (viewContext, name) async {
+                          final added = await ProjectDirectoryPickerScreen.open(
+                            viewContext,
+                            connectionListenable: _connectionNotifier,
+                            projectName: name,
+                          );
+                          if (mounted && added != null && provider != null) {
+                            await ref.read(provider.notifier).refresh();
+                          }
+                          return added;
+                        }
+                      : null,
                   onAccepted: onAccepted,
                   onProjectNameChanged: onProjectNameChanged,
                   liveShare: widget.liveShare?.forNewThread == true
@@ -771,6 +817,7 @@ class WorkspaceView extends StatefulWidget {
     this.onActiveTargetChanged,
     this.presented = true,
     this.initialMenuOpen = false,
+    this.initialDraftOpen = false,
     this.otherComputersUrgentCount = 0,
     this.sidebarCommands,
     this.onOpenTerminal,
@@ -782,6 +829,7 @@ class WorkspaceView extends StatefulWidget {
     this.onAddProject,
     this.onRenameProject,
     this.onRemoveProject,
+    this.onManageWorktrees,
   });
 
   static const drawerPanelKey = ValueKey('workspace-drawer-panel');
@@ -798,6 +846,7 @@ class WorkspaceView extends StatefulWidget {
   onActiveTargetChanged;
   final bool presented;
   final bool initialMenuOpen;
+  final bool initialDraftOpen;
   final int otherComputersUrgentCount;
   final MobileSidebarCommands? sidebarCommands;
   final void Function(BuildContext context, MobileThreadSummary thread)?
@@ -819,6 +868,8 @@ class WorkspaceView extends StatefulWidget {
     MobileProjectSummary project,
   )?
   onRemoveProject;
+  final Future<void> Function(BuildContext, MobileProjectSummary)?
+  onManageWorktrees;
   final String computerName;
   final String? connectionLabel;
   final String? error;
@@ -889,6 +940,7 @@ class _WorkspaceViewState extends State<WorkspaceView>
   @override
   void initState() {
     super.initState();
+    _draftOpen = widget.initialDraftOpen;
     _menuTargetOpen = widget.initialMenuOpen;
     _drawerController =
         AnimationController(
@@ -1835,6 +1887,15 @@ class _WorkspaceViewState extends State<WorkspaceView>
                                             widget.onRemoveProject != null
                                             ? (project) => unawaited(
                                                 widget.onRemoveProject!(
+                                                  context,
+                                                  project,
+                                                ),
+                                              )
+                                            : null,
+                                        onManageWorktrees:
+                                            widget.onManageWorktrees != null
+                                            ? (project) => unawaited(
+                                                widget.onManageWorktrees!(
                                                   context,
                                                   project,
                                                 ),

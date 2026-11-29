@@ -9,10 +9,12 @@ import type { PermissionMode, Thread, WorktreeStart } from "@pigcode/contracts"
 import type { AppState, AppStore, Connection } from "@pigcode/client-runtime"
 import { moveComposerDraft } from "@pigcode/ui-composer"
 import { translate, type Locale } from "@pigcode/ui-primitives"
-import { pickAgentId } from "./agent-context"
+import { pickDefaultAgentInstance } from "./agent-context"
 
 /** 草稿输入框的键：草稿的文字和附件按它记在输入框的记忆里。 */
 export const NEW_THREAD_DRAFT_KEY = "new-thread"
+
+export type DraftWorktree = WorktreeStart | { worktreeId: string } | null
 
 /** 草稿里选好的 Agent 实例、模型与权限；instanceId 为 null 时用默认实例和它的默认模型。 */
 export interface DraftOptions {
@@ -104,26 +106,39 @@ export async function materializeDraft(
   connection: Connection,
   store: AppStore,
   locale: Locale,
-  worktree: WorktreeStart | null = null,
+  {
+    worktree = null,
+    requestId,
+    isCurrent = () => true,
+    selection = draftOptions(),
+  }: {
+    worktree?: DraftWorktree
+    requestId?: string
+    isCurrent?: () => boolean
+    selection?: DraftOptions
+  } = {},
 ): Promise<Thread> {
   const projectId = draftProjectId(store.getSnapshot())
   if (!projectId) throw new Error(translate(locale, "newThread.noProject"))
-  const chosen = draftOptions()
-  const agentId = chosen.agentId ?? (await pickAgentId(connection))
-  if (!agentId) throw new Error(translate(locale, "app.noAgent"))
-  const instanceId = chosen.instanceId ?? agentId
+  const agent = selection.agentId
+    ? { agentId: selection.agentId, instanceId: selection.instanceId ?? selection.agentId }
+    : await pickDefaultAgentInstance(connection)
+  if (!agent) throw new Error(translate(locale, "app.noAgent"))
+  const start = worktree && !("worktreeId" in worktree) ? worktree : null
+  const branch = start?.branch?.trim()
   const thread = (await connection.call("thread.create", {
     projectId,
     title: translate(locale, "thread.defaultTitle"),
-    agentId,
-    instanceId,
-    ...(chosen.modelId ? { modelId: chosen.modelId } : {}),
-    ...(chosen.permissionMode !== null ? { permissionMode: chosen.permissionMode } : {}),
-    ...(chosen.planMode ? { planMode: true } : {}),
-    ...(worktree ? { worktree } : {}),
+    ...agent,
+    ...(selection.modelId ? { modelId: selection.modelId } : {}),
+    ...(selection.permissionMode !== null ? { permissionMode: selection.permissionMode } : {}),
+    ...(selection.planMode ? { planMode: true } : {}),
+    ...(worktree && "worktreeId" in worktree ? worktree : {}),
+    ...(start ? { worktree: { baseRef: start.baseRef, ...(branch ? { branch } : {}) } } : {}),
+    ...(requestId ? { requestId } : {}),
   })) as Thread
   const state = store.getSnapshot()
-  if (state.activeThreadId || draftProjectId(state) !== projectId) {
+  if (!isCurrent() || state.activeThreadId || draftProjectId(state) !== projectId) {
     store.update({ threads: withThread(state.threads, thread) })
     return thread
   }

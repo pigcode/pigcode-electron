@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import { HOST_LOCAL_ID, type HostSummary } from "@pigcode/contracts"
 import {
   HostPool,
+  normalizeLogicalProjectKey,
   useAppStore,
   useContributions,
   useHostPool,
@@ -49,11 +50,15 @@ export function SchedulesContainer({
   hostPool,
   preferredHostId,
   onOpenThread,
+  onAddHost,
+  onAddProjectOnHost,
 }: {
   deps: CoreDeps
   hostPool?: HostPool | undefined
   preferredHostId?: string | undefined
   onOpenThread: (threadId: string, hostId?: string) => void
+  onAddHost?: (() => void) | undefined
+  onAddProjectOnHost?: ((hostId: string) => void) | undefined
 }) {
   const fallbackPool = useMemo(
     () => new HostPool({ localConnection: deps.connection, localStore: deps.store }),
@@ -64,6 +69,7 @@ export function SchedulesContainer({
   const [pickedHostId, setPickedHostId] = useState<string>(() =>
     pool.resolveTargetHostId(preferredHostId),
   )
+  const [preferredProjectName, setPreferredProjectName] = useState<string | null>(null)
   const createHostId = pool.resolveTargetHostId(pickedHostId)
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -153,14 +159,31 @@ export function SchedulesContainer({
     return result
   }
 
+  const preferredProjectId = useMemo(() => {
+    if (preferredProjectName) {
+      const targetKey = normalizeLogicalProjectKey(preferredProjectName)
+      const matched = state.projects.find(
+        (project) => normalizeLogicalProjectKey(project.name) === targetKey,
+      )
+      if (matched) return matched.id
+    }
+    return state.activeProjectId
+  }, [preferredProjectName, state.projects, state.activeProjectId])
+
   return (
     <SchedulesPage
       schedules={schedules}
       projects={state.projects}
-      preferredProjectId={state.activeProjectId}
-      hosts={poolSnap.hosts.length >= 2 ? poolSnap.hosts : undefined}
+      preferredProjectId={preferredProjectId}
+      hosts={poolSnap.hosts}
       targetHostId={createHostId}
-      onTargetHostChange={setPickedHostId}
+      onTargetHostChange={(nextHostId) => {
+        const current =
+          state.projects.find((project) => project.id === preferredProjectId) ?? state.projects[0]
+        if (current) setPreferredProjectName(current.name)
+        setPickedHostId(nextHostId)
+      }}
+      onAddHost={onAddHost}
       scheduleHosts={scheduleHosts}
       onEditingScheduleChange={(editing) => setEditingScheduleId(editing?.id ?? null)}
       agentOptions={{ agents, catalog, onLoadModels: load, defaultInstanceId }}
@@ -176,7 +199,13 @@ export function SchedulesContainer({
           />
         ),
       }}
-      onAddProject={addProject ? () => void addProject.run() : undefined}
+      onAddProject={
+        onAddProjectOnHost
+          ? () => onAddProjectOnHost(createHostId)
+          : addProject
+            ? () => void addProject.run()
+            : undefined
+      }
       historyRevision={historyRevision}
       threads={state.threads}
       loading={loading}

@@ -22,6 +22,7 @@ export interface SettingsSidebarProps {
   hosts?: readonly HostSummary[] | undefined
   settingsHostId?: string | undefined
   onSelectSettingsHost?: ((hostId: string) => void) | undefined
+  onOpenAddHost?: (() => void) | undefined
   /** 排在导航最后、跟着导航滚动的内容，例如插件的 Panel。 */
   children?: ReactNode
 }
@@ -34,6 +35,7 @@ export function SettingsSidebar({
   hosts,
   settingsHostId,
   onSelectSettingsHost,
+  onOpenAddHost,
   children,
 }: SettingsSidebarProps) {
   const { t } = useLocale()
@@ -93,15 +95,15 @@ export function SettingsSidebar({
                 {appPages.map(row)}
               </nav>
             ) : null}
-            <div className="settings-scope-card">
-              <span className="settings-scope-label">{t("settings.hostScope.label")}</span>
-              <HostPickerMenu
-                hosts={hosts}
-                value={settingsHostId}
-                onChange={onSelectSettingsHost}
-                className="settings-scope-trigger"
-              />
-            </div>
+            <div className="settings-scope-head">{t("settings.hostScope.label")}</div>
+            <HostPickerMenu
+              hosts={hosts}
+              value={settingsHostId}
+              onChange={onSelectSettingsHost}
+              onAddHost={onOpenAddHost}
+              variant="sidebar"
+              className="settings-scope-trigger"
+            />
             {hostPages.length > 0 ? (
               <nav className="side-nav" aria-label={t("settings.group.host")}>
                 {hostPages.map(row)}

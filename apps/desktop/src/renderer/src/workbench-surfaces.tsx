@@ -105,8 +105,10 @@ export function FilesPane({ tab }: SurfaceRenderProps) {
               <WorktreePicker
                 worktrees={worktrees.worktrees}
                 activePath={worktrees.activePath}
+                canRemoveActive={worktrees.canRemoveActive}
                 onCreate={worktrees.create}
                 onSwitch={worktrees.switchTo}
+                onUseProjectDirectory={worktrees.useProjectDirectory}
                 onRemove={worktrees.remove}
                 busy={worktrees.busy}
                 compact

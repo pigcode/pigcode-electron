@@ -54,6 +54,7 @@ export interface SchedulesPageProps {
   hosts?: readonly HostSummary[] | undefined
   targetHostId?: string | undefined
   onTargetHostChange?: ((hostId: string) => void) | undefined
+  onAddHost?: (() => void) | undefined
   scheduleHosts?: Readonly<Record<string, HostSummary>> | undefined
   onEditingScheduleChange?: ((schedule: Schedule | null) => void) | undefined
   agentOptions: ScheduleAgentOptions
@@ -115,6 +116,7 @@ export function SchedulesPage({
   hosts,
   targetHostId,
   onTargetHostChange,
+  onAddHost,
   scheduleHosts,
   onEditingScheduleChange,
   agentOptions,
@@ -202,6 +204,7 @@ export function SchedulesPage({
         hosts={hosts}
         targetHostId={targetHostId}
         onTargetHostChange={onTargetHostChange}
+        onAddHost={onAddHost}
         scheduleHost={editing ? scheduleHosts?.[editing.id] : undefined}
         agentOptions={agentOptions}
         composerSources={composerSources}

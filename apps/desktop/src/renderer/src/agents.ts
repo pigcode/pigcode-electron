@@ -45,6 +45,8 @@ export function toComposerAgents(list: AgentList): ComposerAgent[] {
     )
 }
 
+const NO_AGENTS: ComposerAgent[] = []
+
 /**
  * 读取 Agent 实例列表；连上 Host（含重连）与插件启停（revision 变化）后重新读取。
  * 检测失败时都视为可用。
@@ -54,29 +56,30 @@ export function useAgents(
   revision: number,
   connected: boolean,
 ): ComposerAgent[] {
-  const [agents, setAgents] = useState<ComposerAgent[]>([])
+  const [result, setResult] = useState<{ connection: Connection; agents: ComposerAgent[] }>()
   useEffect(() => {
     if (!connected) return undefined
     let cancelled = false
     void (connection.call("agent.list", {}) as Promise<AgentList>)
       .then(async (list) => {
         const base = toComposerAgents(list)
-        if (!cancelled) setAgents(base)
+        if (!cancelled) setResult({ connection, agents: base })
         const detection = (await connection.call("agent.detect", {})) as Detection
         if (cancelled) return
-        setAgents(
-          base.map((agent) => {
+        setResult({
+          connection,
+          agents: base.map((agent) => {
             const installed = detection[agent.id]?.installed
             return typeof installed === "boolean" ? { ...agent, installed } : agent
           }),
-        )
+        })
       })
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
   }, [connection, revision, connected])
-  return agents
+  return result?.connection === connection ? result.agents : NO_AGENTS
 }
 
 /**

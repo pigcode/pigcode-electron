@@ -14,8 +14,10 @@ export interface WorktreeItem {
 export interface WorktreePickerProps {
   worktrees: readonly WorktreeItem[]
   activePath: string | null
+  canRemoveActive?: boolean
   onCreate: () => void | Promise<void>
   onSwitch: (path: string) => void | Promise<void>
+  onUseProjectDirectory?: () => void | Promise<void>
   onRemove: () => void | Promise<void>
   busy?: boolean
   /** 紧凑模式：用于工作台文件 tab 顶部的一行工具条。 */
@@ -29,8 +31,10 @@ const ROOT = ":root"
 export function WorktreePicker({
   worktrees,
   activePath,
+  canRemoveActive = true,
   onCreate,
   onSwitch,
+  onUseProjectDirectory,
   onRemove,
   busy = false,
   compact = false,
@@ -60,7 +64,8 @@ export function WorktreePicker({
           value={activePath ?? ROOT}
           disabled={disabled}
           onValueChange={(next) => {
-            if (typeof next === "string" && next !== ROOT) void run(() => onSwitch(next))
+            if (next === ROOT && onUseProjectDirectory) void run(onUseProjectDirectory)
+            else if (typeof next === "string" && next !== ROOT) void run(() => onSwitch(next))
           }}
         >
           <Select.Trigger
@@ -80,7 +85,7 @@ export function WorktreePicker({
           <Select.Portal>
             <Select.Positioner sideOffset={6} alignItemWithTrigger={false}>
               <Select.Popup>
-                <Select.Item value={ROOT}>
+                <Select.Item value={ROOT} disabled={activePath !== null && !onUseProjectDirectory}>
                   <Select.ItemText>{t("worktree.root")}</Select.ItemText>
                 </Select.Item>
                 {worktrees.map((worktree) => (
@@ -92,13 +97,13 @@ export function WorktreePicker({
             </Select.Positioner>
           </Select.Portal>
         </Select.Root>
-        <Button variant="ghost" size="sm" disabled={disabled} onClick={() => void run(onCreate)}>
+        <Button variant="ghost" size="md" disabled={disabled} onClick={() => void run(onCreate)}>
           {t("worktree.new")}
         </Button>
-        {activePath ? (
+        {activePath && canRemoveActive ? (
           <Button
             variant={confirmRemove ? "danger" : "ghost"}
-            size="sm"
+            size="md"
             disabled={disabled}
             onClick={() => {
               if (confirmRemove) void run(onRemove)
@@ -155,7 +160,7 @@ export function WorktreePicker({
                   >
                     {t("worktree.switch")}
                   </Button>
-                  {active ? (
+                  {active && canRemoveActive ? (
                     confirmRemove ? (
                       <>
                         <span className="worktree-confirm">{t("worktree.deletePrompt")}</span>

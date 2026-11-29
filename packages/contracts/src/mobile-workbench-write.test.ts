@@ -64,6 +64,7 @@ describe("mobile workbench.write contracts", () => {
       worktreeList: "mobile.worktree.list",
       worktreeCreate: "mobile.worktree.create",
       worktreeSwitch: "mobile.worktree.switch",
+      worktreeUseProjectDirectory: "mobile.worktree.useProjectDirectory",
       worktreeRemove: "mobile.worktree.remove",
       checkpointList: "mobile.checkpoint.list",
       checkpointCreate: "mobile.checkpoint.create",
@@ -124,9 +125,10 @@ describe("mobile workbench.write contracts", () => {
     expect(
       commandSchemas["pr.create"].parse({ threadId: "th_1", title: "PR", draft: true }),
     ).toMatchObject({ draft: true })
-    expect(
-      commandSchemas["pr.comment"].parse({ threadId: "th_1", body: "  LGTM  " }),
-    ).toEqual({ threadId: "th_1", body: "LGTM" })
+    expect(commandSchemas["pr.comment"].parse({ threadId: "th_1", body: "  LGTM  " })).toEqual({
+      threadId: "th_1",
+      body: "LGTM",
+    })
     expect(
       commandSchemas["pr.merge"].parse({
         threadId: "th_1",
@@ -268,9 +270,10 @@ describe("mobile workbench.write contracts", () => {
         newPath: "b.ts",
       }),
     ).toEqual({ threadId: "th_1", oldPath: "a.ts", newPath: "b.ts" })
-    expect(
-      mobileWorkspaceRenamePathResult.parse({ oldPath: "a.ts", newPath: "b.ts" }),
-    ).toEqual({ oldPath: "a.ts", newPath: "b.ts" })
+    expect(mobileWorkspaceRenamePathResult.parse({ oldPath: "a.ts", newPath: "b.ts" })).toEqual({
+      oldPath: "a.ts",
+      newPath: "b.ts",
+    })
     expect(
       mobileWorkspaceDeletePathParams.parse({
         threadId: "th_1",
@@ -278,12 +281,13 @@ describe("mobile workbench.write contracts", () => {
         recursive: true,
       }),
     ).toEqual({ threadId: "th_1", path: "dir", recursive: true })
-    expect(
-      mobileWorkspaceDeletePathResult.parse({ path: "dir", deleted: true }),
-    ).toEqual({ path: "dir", deleted: true })
-    expect(
-      mobileWorkspaceDeletePathResult.safeParse({ path: "dir", deleted: false }).success,
-    ).toBe(false)
+    expect(mobileWorkspaceDeletePathResult.parse({ path: "dir", deleted: true })).toEqual({
+      path: "dir",
+      deleted: true,
+    })
+    expect(mobileWorkspaceDeletePathResult.safeParse({ path: "dir", deleted: false }).success).toBe(
+      false,
+    )
   })
 
   it("validates worktree, checkpoint, and PR write schemas strictly", () => {
@@ -295,9 +299,10 @@ describe("mobile workbench.write contracts", () => {
     })
     expect(mobileWorktreeCreateParams.parse({ threadId: "th_1" })).toEqual({ threadId: "th_1" })
     expect(mobileWorktreeCreateResult.parse({ worktree: wt })).toEqual({ worktree: wt })
-    expect(
-      mobileWorktreeSwitchParams.parse({ threadId: "th_1", worktreeId: "wt_1" }),
-    ).toEqual({ threadId: "th_1", worktreeId: "wt_1" })
+    expect(mobileWorktreeSwitchParams.parse({ threadId: "th_1", worktreeId: "wt_1" })).toEqual({
+      threadId: "th_1",
+      worktreeId: "wt_1",
+    })
     expect(mobileWorktreeSwitchResult.parse({ worktree: wt })).toEqual({ worktree: wt })
     expect(mobileWorktreeRemoveParams.parse({ threadId: "th_1" })).toEqual({ threadId: "th_1" })
     expect(mobileWorktreeRemoveResult.parse({ removed: true })).toEqual({ removed: true })
@@ -323,9 +328,9 @@ describe("mobile workbench.write contracts", () => {
       }).success,
     ).toBe(false)
     expect(mobileCheckpointCreateResult.parse({ checkpoint: cp })).toEqual({ checkpoint: cp })
-    expect(
-      mobileCheckpointRestoreParams.parse({ threadId: "th_1", checkpointId: "ck_1" }),
-    ).toEqual({ threadId: "th_1", checkpointId: "ck_1" })
+    expect(mobileCheckpointRestoreParams.parse({ threadId: "th_1", checkpointId: "ck_1" })).toEqual(
+      { threadId: "th_1", checkpointId: "ck_1" },
+    )
     expect(
       mobileCheckpointRestoreResult.parse({
         checkpointId: "ck_1",

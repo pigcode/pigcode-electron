@@ -31,6 +31,8 @@ abstract final class MobileWorkbenchWriteMethods {
   static const worktreeList = 'mobile.worktree.list';
   static const worktreeCreate = 'mobile.worktree.create';
   static const worktreeSwitch = 'mobile.worktree.switch';
+  static const worktreeUseProjectDirectory =
+      'mobile.worktree.useProjectDirectory';
   static const worktreeRemove = 'mobile.worktree.remove';
   static const checkpointList = 'mobile.checkpoint.list';
   static const checkpointCreate = 'mobile.checkpoint.create';
@@ -304,14 +306,17 @@ final class MobileWorktreeListResult {
   const MobileWorktreeListResult({
     required this.worktrees,
     required this.mainActive,
+    this.canRemoveActive = true,
   });
 
   final List<MobileWorktreeItem> worktrees;
   final bool mainActive;
+  final bool canRemoveActive;
 
   factory MobileWorktreeListResult.fromJson(Map<String, dynamic> json) {
     if (json.keys.any(
-      (key) => !const {'worktrees', 'mainActive'}.contains(key),
+      (key) =>
+          !const {'worktrees', 'mainActive', 'canRemoveActive'}.contains(key),
     )) {
       throw const FormatException(
         'MobileWorktreeListResult contains an unknown field',
@@ -326,12 +331,14 @@ final class MobileWorktreeListResult {
     return MobileWorktreeListResult(
       worktrees: worktrees,
       mainActive: mainActive,
+      canRemoveActive: json['canRemoveActive'] as bool? ?? true,
     );
   }
 
   Map<String, Object?> toJson() => {
     'worktrees': worktrees.map((item) => item.toJson()).toList(),
     'mainActive': mainActive,
+    if (!canRemoveActive) 'canRemoveActive': false,
   };
 
   @override
@@ -339,10 +346,12 @@ final class MobileWorktreeListResult {
       identical(this, other) ||
       other is MobileWorktreeListResult &&
           _listEquals(worktrees, other.worktrees) &&
-          mainActive == other.mainActive;
+          mainActive == other.mainActive &&
+          canRemoveActive == other.canRemoveActive;
 
   @override
-  int get hashCode => Object.hash(Object.hashAll(worktrees), mainActive);
+  int get hashCode =>
+      Object.hash(Object.hashAll(worktrees), mainActive, canRemoveActive);
 }
 
 final class MobileCheckpointItem {
@@ -787,6 +796,18 @@ class MobileWorkbenchWriteClient {
     if (map.keys.any((key) => !const {'removed'}.contains(key)) ||
         map['removed'] != true) {
       throw const FormatException('Invalid worktreeRemove result');
+    }
+  }
+
+  Future<void> useProjectDirectory({required String threadId}) async {
+    _requireSupported();
+    _requireNonEmpty(threadId, 'threadId');
+    final result = await _rpc.call(
+      MobileWorkbenchWriteMethods.worktreeUseProjectDirectory,
+      {'threadId': threadId},
+    );
+    if (result is! Map<String, dynamic> || result['ok'] != true) {
+      throw const FormatException('Invalid project directory switch result');
     }
   }
 

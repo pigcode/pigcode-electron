@@ -1,19 +1,16 @@
-/** 工作区侧栏的多主机布局模式切换、拖拽判定与分组展示组件。 */
-import type { DragEvent, ReactNode } from "react"
-import type { HostSummary, Project, Thread } from "@pigcode/contracts"
+/** 工作区侧栏的项目优先跨主机归并、拖拽判定与顶部固定导航组件。 */
+import type { DragEvent } from "react"
+import { HOST_LOCAL_ID, type HostSummary, type Project, type Thread } from "@pigcode/contracts"
 import {
-  Button,
+  HostBadge,
   HostDot,
   ListRow,
   formatShortcut,
   hostDisplayName,
   useLocale,
 } from "@pigcode/ui-primitives"
-import type { SidebarGrouping, SidebarView } from "@pigcode/ui-primitives"
 import { Icon } from "./icon"
-import { sidebarSections, type SidebarSection } from "./sidebar-arrangement"
 import { PROJECT_DRAG_TYPE } from "./sidebar-rows"
-import type { ThreadStatus } from "./thread-status"
 
 /** 拖到项目的上半截放在它前面，下半截放在它后面。 */
 export function dropPlace(event: DragEvent<HTMLElement>): "before" | "after" {
@@ -62,25 +59,6 @@ export function projectDropTargetProps(
   }
 }
 
-export type HostLayoutMode = "mixed" | "host"
-const HOST_LAYOUT_KEY = "pigcode.hostLayout"
-
-export function readHostLayout(): HostLayoutMode {
-  try {
-    return window.localStorage.getItem(HOST_LAYOUT_KEY) === "host" ? "host" : "mixed"
-  } catch {
-    return "mixed"
-  }
-}
-
-export function saveHostLayout(mode: HostLayoutMode): void {
-  try {
-    window.localStorage.setItem(HOST_LAYOUT_KEY, mode)
-  } catch {
-    // 隐私模式或无存储权限时不阻断切换
-  }
-}
-
 /** 工作区侧栏顶部固定导航：只保留新会话与定时任务。 */
 export function WorkspaceSidebarHead({
   activeNav,
@@ -120,117 +98,105 @@ export function WorkspaceSidebarHead({
   )
 }
 
-/** 标题栏右侧的「混排 / 按主机」视图切换控件。 */
-export function WorkspaceHostSwitch({
-  hostLayout,
-  onChange,
-}: {
-  hostLayout: HostLayoutMode
-  onChange: (mode: HostLayoutMode) => void
-}) {
-  const { t } = useLocale()
-  return (
-    <div className="side-host-switch" role="group" aria-label={t("hosts.sidebarMode")}>
-      <button
-        type="button"
-        className="side-host-switch-btn"
-        aria-pressed={hostLayout === "mixed"}
-        onClick={() => onChange("mixed")}
-      >
-        {t("hosts.viewMixed")}
-      </button>
-      <button
-        type="button"
-        className="side-host-switch-btn"
-        aria-pressed={hostLayout === "host"}
-        onClick={() => onChange("host")}
-      >
-        {t("hosts.viewByHost")}
-      </button>
-    </div>
-  )
+export interface CollapsedMixedWorkspace {
+  projects: Project[]
+  threads: Thread[]
+  hostsByProjectId: Record<string, HostSummary[]>
 }
 
-/** 按主机分组展示的项目与会话列表（切换为「按主机」模式时使用）。 */
-export function WorkspaceHostGroups({
+/**
+ * Orca 式项目优先归并：同名逻辑项目合并成侧栏里的单个项目行，其下直接挂载该逻辑项目在各主机的全部工作区会话。
+ * 代表项目优先取本机（其次首个在线主机），原始会话 ID 与 hostOfThread 映射保持不变。
+ */
+export function collapseMixedProjects(
+  projects: readonly Project[],
+  threads: readonly Thread[],
+  hostOfProject?: Readonly<Record<string, HostSummary>>,
+): CollapsedMixedWorkspace {
+  interface Group {
+    rep: Project
+    repHost: HostSummary | undefined
+    members: Project[]
+    hosts: HostSummary[]
+  }
+  const byKey = new Map<string, Group>()
+  const ordered: Group[] = []
+
+  for (const project of projects) {
+    const key = project.name.trim().toLowerCase() || project.id
+    const host = hostOfProject?.[project.id]
+    const existing = byKey.get(key)
+    if (!existing) {
+      const group: Group = {
+        rep: project,
+        repHost: host,
+        members: [project],
+        hosts: host ? [host] : [],
+      }
+      byKey.set(key, group)
+      ordered.push(group)
+      continue
+    }
+    existing.members.push(project)
+    if (host && !existing.hosts.some((item) => item.id === host.id)) {
+      existing.hosts.push(host)
+    }
+    const curLocal = existing.repHost?.id === HOST_LOCAL_ID
+    const nextLocal = host?.id === HOST_LOCAL_ID
+    const curOnline = existing.repHost?.status === "connected"
+    const nextOnline = host?.status === "connected"
+    if (nextLocal || (!curLocal && !curOnline && nextOnline)) {
+      existing.rep = project
+      existing.repHost = host
+    }
+  }
+
+  const canonical = new Map<string, string>()
+  const hostsByProjectId: Record<string, HostSummary[]> = {}
+  const mergedProjects: Project[] = []
+  for (const group of ordered) {
+    mergedProjects.push(group.rep)
+    hostsByProjectId[group.rep.id] = group.hosts
+    for (const member of group.members) canonical.set(member.id, group.rep.id)
+  }
+
+  const mergedThreads = threads.map((thread) => {
+    const target = canonical.get(thread.projectId)
+    return target && target !== thread.projectId ? { ...thread, projectId: target } : thread
+  })
+
+  return { projects: mergedProjects, threads: mergedThreads, hostsByProjectId }
+}
+
+/**
+ * 项目行右侧的主机标识：
+ * - 多主机共有的逻辑项目：显示迷你色点组（悬停列出全部主机）；
+ * - 仅存在于远端主机的项目：显示静谧主机胶囊；
+ * - 仅存在于本机的项目：保持项目行整洁，不叠加多余徽标。
+ */
+export function ProjectHostIndicator({
   hosts,
-  projects,
-  threads,
-  hostOfProject,
-  hostOfThread,
-  grouping,
-  view,
-  threadStatus,
-  expandedProjects,
-  heldThreadId,
-  now,
-  onAddProjectOnHost,
-  renderSectionList,
+  fallbackHost,
 }: {
-  hosts: readonly HostSummary[]
-  projects: readonly Project[]
-  threads: readonly Thread[]
-  hostOfProject?: Readonly<Record<string, HostSummary>> | undefined
-  hostOfThread?: Readonly<Record<string, HostSummary>> | undefined
-  grouping: SidebarGrouping
-  view: SidebarView
-  threadStatus: Record<string, ThreadStatus>
-  expandedProjects: Record<string, boolean>
-  heldThreadId?: string | null | undefined
-  now: number
-  onAddProjectOnHost?: ((hostId: string) => void) | undefined
-  renderSectionList: (
-    sections: SidebarSection[],
-    pinned: Set<string>,
-    skipFirstGroupLabel: boolean,
-  ) => ReactNode
+  hosts?: readonly HostSummary[] | undefined
+  fallbackHost?: HostSummary | undefined
 }) {
   const { t } = useLocale()
-  return (
-    <>
-      {hosts.map((host) => {
-        const hProjects = projects.filter((p) => hostOfProject?.[p.id]?.id === host.id)
-        const hThreads = threads.filter((tr) => hostOfThread?.[tr.id]?.id === host.id)
-        const hSections = sidebarSections(hProjects, hThreads, {
-          grouping,
-          view,
-          status: threadStatus,
-          expandedProjects,
-          heldThreadId,
-          now,
-        })
-        const hFirst = hSections[0]
-        const hPinned = new Set(
-          hFirst?.kind === "pinned" ? hFirst.threads.map((tr) => tr.projectId) : [],
-        )
-        const offline = host.status !== "connected"
-        const displayName = hostDisplayName(host, t("hosts.localTag"))
-        return (
-          <div key={host.id} className="host-group-block">
-            <div className="side-host-group">
-              <HostDot color={host.badgeColor} offline={offline} />
-              <span className="truncate">{displayName}</span>
-              {offline ? (
-                <span className="side-host-group-meta">{t("hosts.offlineBadge")}</span>
-              ) : null}
-              <span className="side-host-group-spacer" />
-              {!offline && onAddProjectOnHost ? (
-                <Button
-                  variant="plain"
-                  className="icon-btn"
-                  type="button"
-                  aria-label={`${t("nav.addProject")} (${displayName})`}
-                  title={t("nav.addProject")}
-                  onClick={() => onAddProjectOnHost(host.id)}
-                >
-                  <Icon name="plus" small />
-                </Button>
-              ) : null}
-            </div>
-            {renderSectionList(hSections, hPinned, false)}
-          </div>
-        )
-      })}
-    </>
-  )
+  if (hosts && hosts.length >= 2) {
+    const label = hosts.map((item) => hostDisplayName(item, t("hosts.localTag"))).join(" · ")
+    return (
+      <span
+        className="host-dot-stack"
+        title={label}
+        aria-label={t("hosts.multiHostCount").replace("{count}", String(hosts.length))}
+      >
+        {hosts.map((item) => (
+          <HostDot key={item.id} color={item.badgeColor} offline={item.status !== "connected"} />
+        ))}
+      </span>
+    )
+  }
+  const single = hosts?.[0] ?? fallbackHost
+  if (!single || single.id === HOST_LOCAL_ID) return null
+  return <HostBadge host={single} />
 }

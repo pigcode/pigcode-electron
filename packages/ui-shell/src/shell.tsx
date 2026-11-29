@@ -61,6 +61,8 @@ export interface ShellProps extends SidebarActionProps {
   browseRemoteDirs?: ((hostId: string, path?: string) => Promise<HostBrowseDirsResult>) | undefined
   onOpenHostsSettings?: (() => void) | undefined
   onOpenAddHost?: (() => void) | undefined
+  /** 外部触发「在指定主机绑定/添加某逻辑项目目录」的请求（来自新会话 Run on 下拉的「设置目录」）。 */
+  bindProjectRequest?: { hostId: string; name?: string | undefined; seq: number } | null | undefined
   /** 线程运行状态；用于侧栏的状态点。 */
   threadStatus?: Record<string, ThreadStatus>
   /** agent 的显示名，按 agent id；侧栏会话行的 agent 缩写由它得出。 */
@@ -136,6 +138,7 @@ export function Shell({
   browseRemoteDirs,
   onOpenHostsSettings,
   onOpenAddHost,
+  bindProjectRequest,
   threadStatus,
   agentNames,
   expandedProjects,
@@ -166,6 +169,7 @@ export function Shell({
   onMarkThreadRead,
   onMarkAllRead,
   onReferenceThread,
+  onManageProjectWorktrees,
   onRenameProject,
   onRemoveProject,
   children,
@@ -174,13 +178,21 @@ export function Shell({
   const registry = useExtensionRegistry()
   const [dialogOpen, setDialogOpen] = useState(false)
   const [dialogHostId, setDialogHostId] = useState<string | undefined>(undefined)
+  const [dialogInitialName, setDialogInitialName] = useState<string | undefined>(undefined)
   const openAddProjectDialog = useCallback(
-    (hostId?: string) => {
+    (hostId?: string, initialName?: string) => {
       setDialogHostId(hostId ?? activeHostId ?? HOST_LOCAL_ID)
+      setDialogInitialName(initialName)
       setDialogOpen(true)
     },
     [activeHostId],
   )
+  useEffect(() => {
+    if (!bindProjectRequest) return
+    setDialogHostId(bindProjectRequest.hostId)
+    setDialogInitialName(bindProjectRequest.name)
+    setDialogOpen(true)
+  }, [bindProjectRequest])
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [localExpanded, setLocalExpanded] = useState<Record<string, boolean>>({})
   const [localSidebarOpen, setLocalSidebarOpen] = useState(true)
@@ -354,6 +366,7 @@ export function Shell({
             hosts={hosts}
             settingsHostId={settingsHostId}
             onSelectSettingsHost={onSelectSettingsHost}
+            onOpenAddHost={onOpenAddHost}
           >
             <SidebarPanels />
           </SettingsSidebar>
@@ -369,7 +382,6 @@ export function Shell({
             agentNames={agentNames}
             expandedProjects={expanded}
             onAddProject={() => openAddProjectDialog()}
-            onAddProjectOnHost={(hostId) => openAddProjectDialog(hostId)}
             onToggleProject={toggleProject}
             onOpenThread={openWorkspaceThread}
             onNewThread={(projectId) => {
@@ -393,6 +405,7 @@ export function Shell({
             onMarkThreadRead={onMarkThreadRead}
             onMarkAllRead={onMarkAllRead}
             onReferenceThread={onReferenceThread}
+            onManageProjectWorktrees={onManageProjectWorktrees}
             onRenameProject={onRenameProject}
             onRemoveProject={onRemoveProject}
             heldThreadId={heldThreadId}
@@ -443,11 +456,16 @@ export function Shell({
       </div>
       <ShellOverlays
         dialogOpen={dialogOpen}
-        onDialogOpenChange={setDialogOpen}
+        onDialogOpenChange={(next) => {
+          setDialogOpen(next)
+          if (!next) setDialogInitialName(undefined)
+        }}
         paletteOpen={paletteOpen}
         onPaletteClose={() => setPaletteOpen(false)}
         hosts={hosts}
         targetHostId={dialogHostId}
+        initialProjectName={dialogInitialName}
+        onOpenAddHost={onOpenAddHost}
         browseRemoteDirs={browseRemoteDirs}
         projects={projects}
         threads={threads}

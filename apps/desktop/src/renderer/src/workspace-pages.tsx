@@ -32,6 +32,8 @@ export function SchedulesView(props: {
   hostPool?: HostPool | undefined
   preferredHostId?: string | undefined
   onOpenThread: (threadId: string, hostId?: string) => void
+  onAddHost?: (() => void) | undefined
+  onAddProjectOnHost?: ((hostId: string) => void) | undefined
 }) {
   return (
     <PageBoundary>

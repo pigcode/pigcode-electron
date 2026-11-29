@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -7,6 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pigcode_client/host_rpc.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 import 'package:pigcode_mobile/new_thread_draft.dart';
+import 'package:pigcode_mobile/new_thread_draft_state.dart';
+import 'package:pigcode_mobile/manage/project_worktrees.dart';
+import 'package:pigcode_mobile/multi_computer_summary.dart';
 import 'package:pigcode_mobile/workspace.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
@@ -51,12 +55,17 @@ const _threads = [
 class _DraftHost implements HostRequests {
   final writes = <Map<String, Object?>>[];
   final lookups = <String>[];
+  final workspaceReads = <String>[];
   bool reject = false;
   bool loseReply = false;
   bool receiptUnavailable = false;
   String defaultInstance = 'default';
   String defaultModel = 'sage';
   MobileDraftReceipt? accepted;
+  String projectId = 'one';
+  String projectPath = '~/local/shared';
+  String branch = 'main';
+  String worktreeId = 'local-wt';
 
   @override
   Stream<Map<String, dynamic>> get notifications => const Stream.empty();
@@ -64,6 +73,36 @@ class _DraftHost implements HostRequests {
   @override
   Future<Object?> call(String method, Map<String, Object?> params) async {
     switch (method) {
+      case MobileProjectMethods.list:
+        return {
+          'projects': [
+            {
+              'id': projectId,
+              'name': '主项目',
+              'displayPath': projectPath,
+              'createdAt': '2026-11-23T00:00:00.000Z',
+              'threadCount': 0,
+            },
+          ],
+        };
+      case MobileProjectWorktreeMethods.options:
+        workspaceReads.add(params['projectId'] as String);
+        return MobileProjectWorktreeOptions(
+          displayPath: projectPath,
+          isGitRepo: true,
+          currentBranch: branch,
+          defaultBaseRef: 'HEAD',
+          baseRefs: const ['HEAD'],
+          worktrees: [
+            MobileProjectWorktree(
+              id: worktreeId,
+              name: 'feature/$worktreeId',
+              displayPath: '$projectPath-worktree',
+              external: false,
+              threadCount: 0,
+            ),
+          ],
+        ).toJson();
       case MobileDraftMethods.options:
         return MobileDraftOptions(
           defaultInstanceId: defaultInstance,
@@ -136,23 +175,51 @@ class _DraftHost implements HostRequests {
 }
 
 class _Connection implements MobileConnection {
-  _Connection(_DraftHost host) : drafts = MobileDraftCommands(host);
+  _Connection(
+    _DraftHost host, {
+    ComputerProfile? profile,
+    this.supportsProjectWorktrees = false,
+  }) : drafts = MobileDraftCommands(host),
+       projects = MobileProjectManageClient(host, supportsProjectManage: true),
+       projectWorktrees = MobileProjectWorktreesClient(
+         host,
+         supported: supportsProjectWorktrees,
+       ),
+       computer = profile ?? _profile(3, '测试电脑');
 
   @override
   final MobileDraftCommands drafts;
   @override
-  final computer = ComputerProfile(
-    address: 'wss://localhost/ws/v1/connect',
-    token: 'fixture',
-    computerKey: base64Url.encode(List<int>.filled(32, 3)).replaceAll('=', ''),
-    name: '测试电脑',
-  );
+  final MobileProjectManageClient projects;
+  @override
+  final MobileProjectWorktreesClient projectWorktrees;
+  @override
+  final bool supportsProjectWorktrees;
+  @override
+  bool get supportsProjectManage => true;
+  @override
+  final ComputerProfile computer;
   @override
   String get deviceId => 'fixture-phone';
+  final _closed = Completer<void>();
+  @override
+  Future<void> get done => _closed.future;
+  bool get closed => _closed.isCompleted;
+  @override
+  Future<void> close() async {
+    if (!closed) _closed.complete();
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
+
+ComputerProfile _profile(int byte, String name) => ComputerProfile(
+  address: 'wss://localhost/ws/v1/connect',
+  token: 'fixture',
+  computerKey: base64Url.encode(List<int>.filled(32, byte)).replaceAll('=', ''),
+  name: name,
+);
 
 Widget _page(_Connection phone) => ProviderScope(
   child: MaterialApp(
@@ -189,6 +256,165 @@ Future<void> _pick(WidgetTester tester, String field, String option) async {
 
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  testWidgets('同名项目换主机后使用目标项目、Agent 和 worktree，重连保留所选目录', (tester) async {
+    final local = _DraftHost();
+    final remote = _DraftHost()
+      ..projectId = 'remote-project'
+      ..projectPath = '~/remote/shared'
+      ..branch = 'remote-main'
+      ..worktreeId = 'remote-wt'
+      ..defaultInstance = 'other';
+    final phone = _Connection(
+      local,
+      profile: _profile(3, '本机'),
+      supportsProjectWorktrees: true,
+    );
+    final remotePhone = _Connection(
+      remote,
+      profile: _profile(4, '远端主机'),
+      supportsProjectWorktrees: true,
+    );
+    final target = ValueNotifier((phone, true));
+    addTearDown(target.dispose);
+    DraftHostTransfer? transfer;
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder(
+              valueListenable: target,
+              builder: (_, selected, _) {
+                final (connection, online) = selected;
+                return NewThreadDraft(
+                  key: ValueKey(connection.computer.computerKey),
+                  connection: online ? connection : null,
+                  computerKey: connection.computer.computerKey,
+                  deviceId: connection.deviceId,
+                  projects: connection == phone
+                      ? _projects
+                      : const [
+                          MobileProjectSummary(id: 'unrelated', name: '另一项目'),
+                          MobileProjectSummary(
+                            id: 'remote-project',
+                            name: '主项目',
+                          ),
+                        ],
+                  online: online,
+                  onAccepted: (_) {},
+                  transfer: transfer,
+                  hosts: [
+                    for (final candidate in [phone, remotePhone])
+                      ComputerSummaryEntry(
+                        profile: candidate.computer,
+                        isActive: candidate == connection,
+                        activeConnected: candidate == connection && online,
+                      ),
+                  ],
+                  onSelectHost: (entry, draft) {
+                    transfer = draft;
+                    target.value = (remotePhone, true);
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _pick(tester, '会话工作区', 'feature/local-wt');
+    await tester.enterText(_input, '保留同一个项目的草稿');
+    await tester.pumpAndSettle();
+    await _pick(tester, '运行主机', '远端主机');
+    expect(_choiceLabel('草稿项目', '主项目'), findsOneWidget);
+    expect(_choiceLabel('草稿 Agent 实例', '团队实例 · Fake'), findsOneWidget);
+    expect(_choiceLabel('会话工作区', 'remote-main'), findsOneWidget);
+    expect(find.text('保留同一个项目的草稿'), findsOneWidget);
+    expect(remote.workspaceReads, ['remote-project']);
+
+    await _pick(tester, '会话工作区', 'feature/remote-wt');
+    target.value = (remotePhone, false);
+    await tester.pumpAndSettle();
+    target.value = (remotePhone, true);
+    await tester.pumpAndSettle();
+    expect(_choiceLabel('会话工作区', 'feature/remote-wt'), findsOneWidget);
+    await tester.tap(_send);
+    await tester.pumpAndSettle();
+    expect(local.writes, isEmpty);
+    expect(remote.writes.single, containsPair('projectId', 'remote-project'));
+    expect(remote.writes.single, containsPair('instanceId', 'other'));
+    expect(remote.writes.single, containsPair('worktreeId', 'remote-wt'));
+  });
+
+  testWidgets('项目管理弹层切换主机时只读取目标绑定，关闭后释放该连接', (tester) async {
+    final local = _DraftHost();
+    final remote = _DraftHost()
+      ..projectId = 'remote-project'
+      ..projectPath = '~/remote/shared'
+      ..worktreeId = 'remote-wt';
+    final phone = _Connection(
+      local,
+      profile: _profile(5, '本机'),
+      supportsProjectWorktrees: true,
+    );
+    final remotePhone = _Connection(
+      remote,
+      profile: _profile(6, '远端主机'),
+      supportsProjectWorktrees: true,
+    );
+    final connection = ValueNotifier<MobileConnection?>(phone);
+    addTearDown(connection.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showProjectWorktrees(
+                  context,
+                  connectionListenable: connection,
+                  projectId: 'one',
+                  projectName: '主项目',
+                  computerName: phone.computer.name,
+                  computerKey: phone.computer.computerKey,
+                  hosts: [
+                    ComputerSummaryEntry(
+                      profile: phone.computer,
+                      isActive: true,
+                      activeConnected: true,
+                    ),
+                    ComputerSummaryEntry(
+                      profile: remotePhone.computer,
+                      isActive: false,
+                      activeConnected: false,
+                    ),
+                  ],
+                  connectHost: (_) async => remotePhone,
+                ),
+                child: const Text('打开'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    expect(find.text('feature/local-wt'), findsOneWidget);
+    await tester.tap(find.text('运行主机'));
+    await tester.pumpAndSettle();
+    await tester.tap(_pickerOption('远端主机'));
+    await tester.pumpAndSettle();
+    expect(find.text('feature/remote-wt'), findsOneWidget);
+    expect(find.text('feature/local-wt'), findsNothing);
+    expect(local.workspaceReads, ['one']);
+    expect(remote.workspaceReads, ['remote-project']);
+    await tester.tap(find.byTooltip('关闭弹层'));
+    await tester.pumpAndSettle();
+    expect(remotePhone.closed, isTrue);
+    expect(phone.closed, isFalse);
+  });
 
   testWidgets(
     'keeps the selected project and applies a picker result across reconnect',

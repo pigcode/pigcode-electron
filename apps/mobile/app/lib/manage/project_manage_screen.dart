@@ -14,8 +14,9 @@ import '../workspace_icon.dart';
 import 'manage_form_widgets.dart';
 import 'manage_utils.dart';
 import 'project_directory_picker_screen.dart';
+import 'project_worktrees.dart';
 
-enum _ProjectRowAction { rename, remove }
+enum _ProjectRowAction { worktrees, rename, remove }
 
 /// 集中项目管理页：展示所有项目、脱敏 `~` 相对路径与会话数，支持添加、重命名与移除。
 class ProjectManageScreen extends StatefulWidget {
@@ -139,6 +140,13 @@ class _ProjectManageScreenState extends State<ProjectManageScreen> {
       title: project.name,
       content: (sheetContext) => SliverList.list(
         children: [
+          if (connectionSupportsProjectWorktrees(_connection))
+            MobileSheetAction(
+              glyph: WorkspaceGlyph.folderOpen,
+              label: '管理 worktree',
+              onTap: () =>
+                  Navigator.pop(sheetContext, _ProjectRowAction.worktrees),
+            ),
           MobileSheetAction(
             glyph: WorkspaceGlyph.pencil,
             label: '重命名项目',
@@ -155,6 +163,15 @@ class _ProjectManageScreenState extends State<ProjectManageScreen> {
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case _ProjectRowAction.worktrees:
+        await showProjectWorktrees(
+          context,
+          connectionListenable: widget.connectionListenable,
+          projectId: project.id,
+          projectName: project.name,
+          computerName:
+              widget.computerName ?? _connection?.computerName ?? '主机',
+        );
       case _ProjectRowAction.rename:
         await _renameProject(project);
       case _ProjectRowAction.remove:

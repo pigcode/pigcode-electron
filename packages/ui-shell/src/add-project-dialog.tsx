@@ -1,8 +1,9 @@
 /**
- * 「创建项目」对话框：项目名称与源文件夹。
- * 源文件夹通过系统自带的文件管理器选择；项目名称留空时用文件夹名。
+ * 「创建项目」对话框：支持始终选择目标运行主机（参考 Orca：单机也显示并可直达添加远程主机）、
+ * 预设项目名（用于为既有逻辑项目在另一台主机「设置目录」），以及本机选择器 / 远端目录浏览。
  */
 import { useEffect, useRef, useState } from "react"
+import { ArrowUp, Home } from "lucide-react"
 import { HOST_LOCAL_ID, type HostBrowseDirsResult, type HostSummary } from "@pigcode/contracts"
 import { Button, Dialog, HostPickerMenu, Input, Spinner, useLocale } from "@pigcode/ui-primitives"
 import { Icon } from "./icon"
@@ -19,10 +20,14 @@ export function projectNameFromPath(path: string): string {
 export interface AddProjectDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** 可选多主机列表；有 2 台及以上主机时显示目标主机选择。 */
+  /** 可选多主机列表；传入时始终显示目标主机选择（含单机）。 */
   hosts?: readonly HostSummary[] | undefined
   /** 初始目标主机 id；默认本机。 */
   targetHostId?: string | undefined
+  /** 预填项目名（例如从新会话「设置目录」进入时绑定既有逻辑项目）。 */
+  initialName?: string | undefined
+  /** 下拉菜单底部的「添加远程主机…」快捷入口。 */
+  onAddHost?: (() => void) | undefined
   /** 远程主机目录浏览回调（调用 host.browseDirs）。 */
   browseRemoteDirs?: ((hostId: string, path?: string) => Promise<HostBrowseDirsResult>) | undefined
   /** 创建项目；name 为 undefined 时由 Host 取文件夹名。 */
@@ -35,6 +40,8 @@ export function AddProjectDialog({
   onOpenChange,
   hosts,
   targetHostId,
+  initialName,
+  onAddHost,
   browseRemoteDirs,
   onAdd,
 }: AddProjectDialogProps) {
@@ -50,7 +57,7 @@ export function AddProjectDialog({
   const browseSeqRef = useRef(0)
   const pathEditedRef = useRef(false)
 
-  const showHostPicker = Boolean(hosts && hosts.length >= 2)
+  const showHostPicker = Boolean(hosts && hosts.length > 0)
   const isRemote = selectedHostId !== HOST_LOCAL_ID
   const effectiveFolder = isRemote ? (folder ?? remoteListing?.path ?? null) : folder
   const folderName = effectiveFolder ? projectNameFromPath(effectiveFolder) : ""
@@ -60,13 +67,14 @@ export function AddProjectDialog({
     if (!open) return
     browseSeqRef.current += 1
     pathEditedRef.current = false
+    setName(initialName ?? "")
     setSelectedHostId(targetHostId ?? HOST_LOCAL_ID)
     setFolder(null)
     setRemoteListing(null)
     setRemotePathInput("")
     setRemoteError(null)
     setRemoteLoading(false)
-  }, [open, targetHostId])
+  }, [open, targetHostId, initialName])
 
   useEffect(() => {
     if (!open || !isRemote || !browseRemoteDirs) return
@@ -99,6 +107,7 @@ export function AddProjectDialog({
       setName("")
       setFolder(null)
       setRemoteListing(null)
+      setRemotePathInput("")
       setRemoteError(null)
       setRemoteLoading(false)
     }
@@ -126,7 +135,7 @@ export function AddProjectDialog({
     }
   }
 
-  /** 打开系统文件夹选择框；返回选中的路径，取消或正在选择时返回 null。 */
+  /** 打开系统文件夹选择器；用户取消时返回 null，已有选择不变。 */
   async function chooseFolder(): Promise<string | null> {
     const pick = window.pigcodeNative?.pickFolder
     if (!pick || picking) return null
@@ -176,22 +185,29 @@ export function AddProjectDialog({
             {showHostPicker && hosts ? (
               <div className="field">
                 <span className="label">{t("hosts.targetHost")}</span>
-                <div>
-                  <HostPickerMenu
-                    hosts={hosts}
-                    value={selectedHostId}
-                    onlineOnly
-                    onChange={(nextId) => {
-                      browseSeqRef.current += 1
-                      pathEditedRef.current = false
-                      setSelectedHostId(nextId)
-                      setFolder(null)
-                      setRemoteListing(null)
-                      setRemotePathInput("")
-                      setRemoteError(null)
-                    }}
-                  />
-                </div>
+                <HostPickerMenu
+                  hosts={hosts}
+                  value={selectedHostId}
+                  variant="field"
+                  onlineOnly
+                  onAddHost={
+                    onAddHost
+                      ? () => {
+                          close(false)
+                          onAddHost()
+                        }
+                      : undefined
+                  }
+                  onChange={(nextId) => {
+                    browseSeqRef.current += 1
+                    pathEditedRef.current = false
+                    setSelectedHostId(nextId)
+                    setFolder(null)
+                    setRemoteListing(null)
+                    setRemotePathInput("")
+                    setRemoteError(null)
+                  }}
+                />
               </div>
             ) : null}
             <div className="field">
@@ -218,22 +234,26 @@ export function AddProjectDialog({
                 <div className="remote-dir-box">
                   <div className="remote-dir-bar">
                     <Button
-                      size="sm"
+                      size="icon"
                       type="button"
                       variant="ghost"
+                      aria-label={t("hosts.parentDir")}
+                      title={t("hosts.parentDir")}
                       disabled={remoteLoading || !remoteListing?.parentPath}
                       onClick={() => void navigateRemote(remoteListing?.parentPath ?? undefined)}
                     >
-                      {t("hosts.parentDir")}
+                      <ArrowUp className="ic" aria-hidden="true" />
                     </Button>
                     <Button
-                      size="sm"
+                      size="icon"
                       type="button"
                       variant="ghost"
+                      aria-label={t("hosts.homeDir")}
+                      title={t("hosts.homeDir")}
                       disabled={remoteLoading}
                       onClick={() => void navigateRemote(remoteListing?.homePath)}
                     >
-                      {t("hosts.homeDir")}
+                      <Home className="ic" aria-hidden="true" />
                     </Button>
                     <Input
                       className="remote-dir-path"
@@ -253,11 +273,13 @@ export function AddProjectDialog({
                     />
                   </div>
                   {remoteLoading ? (
-                    <div className="remote-dir-bar">
+                    <div className="remote-dir-state">
                       <Spinner className="ic ic-sm" />
                     </div>
                   ) : remoteError ? (
-                    <p className="error-text">{remoteError}</p>
+                    <div className="remote-dir-state">
+                      <p className="error-text">{remoteError}</p>
+                    </div>
                   ) : (
                     <div className="remote-dir-list">
                       {remoteListing && remoteListing.entries.length > 0 ? (
@@ -276,7 +298,7 @@ export function AddProjectDialog({
                           </button>
                         ))
                       ) : (
-                        <span className="hint">{t("hosts.emptyDir")}</span>
+                        <div className="remote-dir-state">{t("hosts.emptyDir")}</div>
                       )}
                     </div>
                   )}

@@ -457,7 +457,16 @@ try {
     imports: ["import 'composer_models.dart';", "import 'src/attachments.dart';"],
     externalModels: { MobileThreadReference: "MobileThreadReference" },
     overrides: {
-      MobileDraftCreateParams: textOrAttachmentsOverride,
+      MobileDraftCreateParams: {
+        ...textOrAttachmentsOverride,
+        validate: [
+          ...(textOrAttachmentsOverride.validate ?? []),
+          "if (worktree != null && worktreeId != null) {",
+          "  throw const FormatException('Choose one worktree target');",
+          "}",
+        ],
+      },
+      MobileDraftWorktreeStart: { fields: { branch: { trim: true } } },
       MobileDraftInstance: { fields: { supportsImages: { defaultTrueBool: true } } },
       MobileDraftModel: { fields: { efforts: { trim: true } } },
     },

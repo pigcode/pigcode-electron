@@ -700,7 +700,12 @@
   --schedule-template-h: 114px;
   --instance-accent-default: #5279bf;
   --remote-dir-h: 220px;
-  --host-verify-digits-fs: 24px;
+  --host-verify-digits-fs: 22px;
+  --host-picker-menu-w: 268px;
+  --host-picker-menu-max-w: 360px;
+  --host-chip-max-w: 116px;
+  --host-control-w: 240px;
+  --host-swatch-dot: 10px;
   /*
     Agent 页：列表和设置装在同一张卡片里，左边列表栏的宽度、列表每一行的高度（两行的列表行，
     DialogList 的多行最小高 48）；卡片高度跟着窗口、上下有界，两栏各自滚动。设置行里输入框与下拉框

@@ -18,7 +18,12 @@ export const thread = (
   projectId: string,
   title: string,
   updatedAt: string,
-  patch: { archivedAt?: string; unread?: boolean } = {},
+  patch: {
+    archivedAt?: string
+    unread?: boolean
+    worktreeId?: string
+    worktreeBranch?: string
+  } = {},
 ) => ({
   id,
   projectId,

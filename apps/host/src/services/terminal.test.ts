@@ -1,5 +1,5 @@
 /** 用 fake PTY 工厂验证 open/write/output/resize/close，不加载原生模块。 */
-import { mkdtemp, realpath } from "node:fs/promises"
+import { mkdtemp, realpath, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -128,6 +128,7 @@ describe("terminal service", () => {
     const { ctx, project, thread } = await setupTerminal(pty)
     const worktree = await mkdtemp(join(tmpdir(), "pigcode-terminal-worktree-"))
     roots.push(worktree)
+    await writeFile(join(worktree, ".git"), "")
     ctx.storage.db
       .prepare(
         `INSERT INTO worktrees
@@ -135,6 +136,7 @@ describe("terminal service", () => {
          VALUES (?, ?, ?, ?, ?, 'active', ?, NULL)`,
       )
       .run("wt_test", project.id, thread.id, worktree, "pigcode/test", new Date().toISOString())
+    ctx.storage.db.prepare(`UPDATE threads SET worktree_id = 'wt_test' WHERE id = ?`).run(thread.id)
 
     await ctx.terminal.open({ threadId: thread.id }, 80, 24)
 

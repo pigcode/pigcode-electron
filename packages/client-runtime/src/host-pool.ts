@@ -18,6 +18,7 @@ import {
   type Thread,
 } from "@pigcode/contracts"
 import { Connection, type ConnectionHandlers } from "./connection"
+import { groupLogicalProjects, type LogicalProjectGroup } from "./logical-projects"
 import { AppStore } from "./store"
 import type { HostTransport } from "./transport"
 
@@ -332,6 +333,10 @@ export class HostPool {
       }
     }
     return out
+  }
+
+  logicalProjects(): LogicalProjectGroup[] {
+    return groupLogicalProjects(this.mixedProjects())
   }
 
   mixedThreads(): MixedThreadEntry[] {

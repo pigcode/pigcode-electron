@@ -349,6 +349,33 @@ const MIGRATIONS: Migration[] = [
   CREATE INDEX idx_attachments_thread ON attachments(thread_id);
   CREATE INDEX idx_attachments_staging_expires ON attachments(status, expires_at);
   `,
+  `
+  ALTER TABLE worktrees RENAME TO legacy_worktrees;
+  CREATE TABLE worktrees (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+    path TEXT NOT NULL,
+    branch TEXT,
+    cwd TEXT,
+    status TEXT NOT NULL,
+    external INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    removed_at TEXT
+  );
+  INSERT INTO worktrees (id, project_id, thread_id, path, branch, cwd, status, created_at, removed_at)
+    SELECT id, project_id, thread_id, path, branch, cwd, status, created_at, removed_at
+    FROM legacy_worktrees;
+  DROP TABLE legacy_worktrees;
+  CREATE UNIQUE INDEX idx_worktrees_checkout ON worktrees(project_id, path) WHERE status <> 'deleted';
+  CREATE INDEX idx_worktrees_origin ON worktrees(thread_id);
+  ALTER TABLE threads ADD COLUMN worktree_id TEXT REFERENCES worktrees(id);
+  UPDATE threads SET worktree_id = (
+    SELECT id FROM worktrees WHERE thread_id = threads.id AND status = 'active'
+    ORDER BY created_at DESC, rowid DESC LIMIT 1
+  );
+  CREATE INDEX idx_threads_worktree ON threads(worktree_id);
+  `,
 ]
 
 /**

@@ -11,7 +11,7 @@ import 'workspace_icon.dart';
 
 enum _ThreadAction { pin, read, archive }
 
-enum _ProjectAction { newThread, rename, remove }
+enum _ProjectAction { newThread, worktrees, rename, remove }
 
 const _timeGroups = ['今天', '昨天', '最近 7 天', '最近 30 天', '更早'];
 
@@ -56,6 +56,7 @@ class SidebarMenu extends StatefulWidget {
     this.onAddProject,
     this.onRenameProject,
     this.onRemoveProject,
+    this.onManageWorktrees,
     this.onSettings,
     this.commands,
     this.active = true,
@@ -91,6 +92,7 @@ class SidebarMenu extends StatefulWidget {
   final VoidCallback? onAddProject;
   final ValueChanged<MobileProjectSummary>? onRenameProject;
   final ValueChanged<MobileProjectSummary>? onRemoveProject;
+  final ValueChanged<MobileProjectSummary>? onManageWorktrees;
   final VoidCallback? onSettings;
   final MobileSidebarCommands? commands;
   final bool active;
@@ -189,6 +191,8 @@ class _SidebarMenuState extends State<SidebarMenu> {
     final items = [
       if (widget.onNewThread != null)
         (WorkspaceGlyph.compose, '新建会话', _ProjectAction.newThread),
+      if (widget.onManageWorktrees != null)
+        (WorkspaceGlyph.folderOpen, '管理 worktree', _ProjectAction.worktrees),
       if (widget.onRenameProject != null)
         (WorkspaceGlyph.pencil, '重命名项目', _ProjectAction.rename),
       if (widget.onRemoveProject != null)
@@ -215,6 +219,8 @@ class _SidebarMenuState extends State<SidebarMenu> {
     switch (action) {
       case _ProjectAction.newThread:
         widget.onNewThread?.call(project.id);
+      case _ProjectAction.worktrees:
+        widget.onManageWorktrees?.call(project);
       case _ProjectAction.rename:
         widget.onRenameProject?.call(project);
       case _ProjectAction.remove:
@@ -815,7 +821,8 @@ class _SidebarMenuState extends State<SidebarMenu> {
                         onLongPress:
                             widget.online &&
                                 (widget.onRenameProject != null ||
-                                    widget.onRemoveProject != null)
+                                    widget.onRemoveProject != null ||
+                                    widget.onManageWorktrees != null)
                             ? () => _showProjectActions(project)
                             : null,
                         child: ConstrainedBox(

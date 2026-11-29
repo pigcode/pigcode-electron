@@ -39,6 +39,7 @@ export const workbenchZhCN = {
   "hostError.GH_NOT_AVAILABLE": "没找到 GitHub 的命令行工具 gh，装好再试",
   "hostError.GH_NOT_AUTHENTICATED": "gh 还没登录。在终端运行 gh auth login 再试。",
   "hostError.GIT_NO_REMOTE": "这个仓库没连到 GitHub。用 git remote add 加一个再试。",
+  "hostError.GIT_INVALID_BRANCH_NAME": "请输入有效的 Git 分支名。",
   "hostError.AGENT_INSTANCE_IN_USE": "还有会话在用这个 Agent。先换成别的，再删除。",
   "hostError.AGENT_INSTANCE_ID_TAKEN": "这个 ID 已经有了，换一个",
   "hostError.COMMAND_ID_CONFLICT": "这个命令编号已用于其他操作",
@@ -102,6 +103,7 @@ export const workbenchEnUS: Record<keyof typeof workbenchZhCN, string> = {
     "gh isn't signed in. Run gh auth login in a terminal and try again.",
   "hostError.GIT_NO_REMOTE":
     "This repo isn't connected to GitHub. Add one with git remote add and try again.",
+  "hostError.GIT_INVALID_BRANCH_NAME": "Enter a valid Git branch name.",
   "hostError.AGENT_INSTANCE_IN_USE":
     "Threads still use this agent. Switch them to another one first.",
   "hostError.AGENT_INSTANCE_ID_TAKEN": "This ID is taken. Pick another one.",

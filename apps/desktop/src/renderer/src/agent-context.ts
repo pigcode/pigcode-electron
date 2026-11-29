@@ -52,22 +52,23 @@ export async function refreshAgentViews(deps: {
   deps.store.update({ agentRevision: deps.store.getSnapshot().agentRevision + 1 })
 }
 
-/** 询问 Host 新会话的默认 agent；没有任何可用的 agent 时为 null。 */
-export async function pickAgentId(connection: Connection): Promise<string | null> {
+/** 读取目标主机为新会话选出的 Agent 及其实例。 */
+export async function pickDefaultAgentInstance(
+  connection: Connection,
+): Promise<{ agentId: string; instanceId: string } | null> {
   const result = (await connection.call("agent.default", {})) as {
     id?: unknown
     instanceId?: unknown
   }
-  return typeof result.id === "string" && result.id.length > 0 ? result.id : null
+  if (typeof result.id !== "string" || !result.id) return null
+  return {
+    agentId: result.id,
+    instanceId:
+      typeof result.instanceId === "string" && result.instanceId ? result.instanceId : result.id,
+  }
 }
 
 /** 新会话默认使用的实例；Host 没有给出实例时退回 Agent id（即默认实例）。 */
 export async function pickInstanceId(connection: Connection): Promise<string | null> {
-  const result = (await connection.call("agent.default", {})) as {
-    id?: unknown
-    instanceId?: unknown
-  }
-  if (typeof result.instanceId === "string" && result.instanceId.length > 0)
-    return result.instanceId
-  return typeof result.id === "string" && result.id.length > 0 ? result.id : null
+  return (await pickDefaultAgentInstance(connection))?.instanceId ?? null
 }

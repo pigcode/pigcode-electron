@@ -58,6 +58,7 @@ export interface ScheduleEditorProps {
   hosts?: readonly HostSummary[] | undefined
   targetHostId?: string | undefined
   onTargetHostChange?: ((hostId: string) => void) | undefined
+  onAddHost?: (() => void) | undefined
   scheduleHost?: HostSummary | undefined
   agentOptions: ScheduleAgentOptions
   composerSources?: ScheduleComposerSources | undefined
@@ -125,6 +126,7 @@ export function ScheduleEditor({
   hosts,
   targetHostId,
   onTargetHostChange,
+  onAddHost,
   scheduleHost,
   agentOptions,
   composerSources,
@@ -369,8 +371,10 @@ export function ScheduleEditor({
             hosts={hosts}
             targetHostId={targetHostId}
             scheduleHost={scheduleHost}
+            projectCount={projects.length}
             hostOffline={hostOffline}
             saving={saving}
+            onAddHost={onAddHost}
             onSelectHost={
               onTargetHostChange
                 ? (nextHost) => {

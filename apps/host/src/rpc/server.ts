@@ -153,7 +153,7 @@ export class RpcServer {
       return dispatchThreadCommand(this.ctx, command, parsed, (id) => this.feed.changed(id))
     }
     if (WORKBENCH_COMMANDS.has(command)) {
-      return dispatchWorkbenchCommand(this.ctx, command, parsed)
+      return dispatchWorkbenchCommand(this.ctx, command, parsed, (id) => this.feed.changed(id))
     }
     if (TERMINAL_COMMANDS.has(command)) {
       return dispatchTerminalCommand(this.ctx, command, parsed, {

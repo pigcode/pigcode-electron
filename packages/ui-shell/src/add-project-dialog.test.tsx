@@ -158,4 +158,35 @@ describe("AddProjectDialog", () => {
     await screen.findByText("此目录下没有子文件夹")
     expect(input.value).toBe("/srv/app")
   })
+
+  it("always shows the target host selector even with a single host and offers add remote host", async () => {
+    mockPicker(null)
+    const onAddHost = vi.fn()
+    render(
+      <LocaleProvider locale="zh-CN">
+        <AddProjectDialog
+          open
+          onOpenChange={vi.fn()}
+          onAdd={vi.fn()}
+          hosts={[
+            makeHost({
+              id: "local",
+              name: "本机",
+              kind: "local",
+              badgeColor: "blue",
+              channel: "local",
+            }),
+          ]}
+          targetHostId="local"
+          initialName="pigcode"
+          onAddHost={onAddHost}
+        />
+      </LocaleProvider>,
+    )
+
+    expect((screen.getByLabelText("名字") as HTMLInputElement).value).toBe("pigcode")
+    await userEvent.click(screen.getByRole("button", { name: "运行主机" }))
+    await userEvent.click(await screen.findByRole("menuitem", { name: /添加远程主机/ }))
+    expect(onAddHost).toHaveBeenCalledTimes(1)
+  })
 })

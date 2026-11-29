@@ -4,6 +4,7 @@
  * 规则在 sidebar-arrangement.ts。按项目分组时项目可以拖动，或者从右键菜单上移、下移。
  */
 import { useEffect, useState, type ReactNode } from "react"
+import { GitBranch } from "lucide-react"
 import { HOST_LOCAL_ID, type HostSummary, type Project, type Thread } from "@pigcode/contracts"
 import {
   Button,
@@ -36,16 +37,11 @@ import type { ThreadStatus } from "./thread-status"
 import { useThreadShortcuts } from "./thread-shortcuts"
 import { useToast } from "./toast"
 import {
-  WorkspaceHostGroups,
-  WorkspaceHostSwitch,
+  ProjectHostIndicator,
   WorkspaceSidebarHead,
+  collapseMixedProjects,
   projectDropTargetProps,
-  readHostLayout,
-  saveHostLayout,
-  type HostLayoutMode,
 } from "./workspace-sidebar-layout"
-
-export type { HostLayoutMode }
 
 /** 工作区侧栏所需的数据与事件；数据由 store 传入。 */
 export interface WorkspaceSidebarProps {
@@ -66,11 +62,10 @@ export interface WorkspaceSidebarProps {
   onOpenSchedules?: () => void
   /** 正在看的顶层页面：定时任务页时对应入口高亮。 */
   activeNav?: "schedules" | undefined
-  /** 多主机列表与归属映射（Orca 混排 / 按主机分组切换）。 */
+  /** 多主机列表与归属映射（项目优先统一视图：项目行在上、各主机工作区会话在下）。 */
   hosts?: readonly HostSummary[] | undefined
   hostOfProject?: Readonly<Record<string, HostSummary>> | undefined
   hostOfThread?: Readonly<Record<string, HostSummary>> | undefined
-  onAddProjectOnHost?: ((hostId: string) => void) | undefined
   /** 会话行右键菜单里的重命名与归档；两个都传时才有菜单。 */
   onRenameThread?: ((threadId: string, title: string) => void) | undefined
   onArchiveThread?: ((threadId: string) => void) | undefined
@@ -83,6 +78,7 @@ export interface WorkspaceSidebarProps {
   onMarkAllRead?: (() => void) | undefined
   /** 会话行右键菜单里的「在输入框里引用」（#81）；不传时没有这一项。 */
   onReferenceThread?: ((thread: Thread) => void) | undefined
+  onManageProjectWorktrees?: ((projectId: string) => void) | undefined
   /** 项目行右键菜单里的重命名与移除；两个都传时才有菜单，菜单里另有「在文件管理器中打开」。 */
   onRenameProject?: ((projectId: string, name: string) => void) | undefined
   onRemoveProject?: ((projectId: string) => void) | undefined
@@ -106,6 +102,7 @@ export type SidebarActionProps = Pick<
   | "onMarkThreadRead"
   | "onMarkAllRead"
   | "onReferenceThread"
+  | "onManageProjectWorktrees"
   | "onRenameProject"
   | "onRemoveProject"
 >
@@ -143,7 +140,7 @@ function useMinuteClock(): number {
   return now
 }
 
-/** 绘制工作区导航，支持 Orca 式多主机混排或按主机分组展示。 */
+/** 绘制工作区导航：项目优先统一视图，多主机同名项目自动归并，下方列出各主机工作区会话。 */
 export function WorkspaceSidebar({
   projects,
   threads,
@@ -152,7 +149,6 @@ export function WorkspaceSidebar({
   agentNames = {},
   expandedProjects,
   onAddProject,
-  onAddProjectOnHost,
   onToggleProject,
   onOpenThread,
   onNewThread,
@@ -169,6 +165,7 @@ export function WorkspaceSidebar({
   onMarkThreadRead,
   onMarkAllRead,
   onReferenceThread,
+  onManageProjectWorktrees,
   onRenameProject,
   onRemoveProject,
   heldThreadId = null,
@@ -181,11 +178,6 @@ export function WorkspaceSidebar({
   const openFailed = useOpenFailure()
   const [grouping, setGrouping] = useSidebarGrouping()
   const [view, setView] = useSidebarView()
-  const [hostLayout, setHostLayoutState] = useState<HostLayoutMode>(readHostLayout)
-  const setHostLayout = (next: HostLayoutMode) => {
-    setHostLayoutState(next)
-    saveHostLayout(next)
-  }
   const now = useMinuteClock()
   // 同一时间只有一行在改名；项目与会话的 id 前缀不同，不会撞上。
   const [renamingId, setRenamingId] = useState<string | null>(null)
@@ -193,7 +185,10 @@ export function WorkspaceSidebar({
   const [drop, setDrop] = useState<{ id: string; place: "before" | "after" } | null>(null)
   const projectNames = new Map(projects.map((project) => [project.id, project.name]))
   const multiHost = Boolean(hosts && hosts.length >= 2)
-  const sections = sidebarSections(projects, threads, {
+  const collapsed = multiHost
+    ? collapseMixedProjects(projects, threads, hostOfProject)
+    : { projects, threads, hostsByProjectId: undefined }
+  const sections = sidebarSections(collapsed.projects, collapsed.threads, {
     grouping,
     view,
     status: threadStatus,
@@ -212,7 +207,12 @@ export function WorkspaceSidebar({
   const reorder = (id: string, target: string, place: "before" | "after") =>
     setView({
       projectOrder: "manual",
-      projectIds: moveProject(projectOrder(projects, threads, view), id, target, place),
+      projectIds: moveProject(
+        projectOrder(collapsed.projects, collapsed.threads, view),
+        id,
+        target,
+        place,
+      ),
     })
 
   /** 改名中的那一行拿到提交与取消；其余行为 null。 */
@@ -251,6 +251,10 @@ export function WorkspaceSidebar({
     const isRemote = Boolean(host && host.id !== HOST_LOCAL_ID)
     const index = projectIds.indexOf(project.id)
     const manageable = !offline && onRenameProject !== undefined && onRemoveProject !== undefined
+    const projectHosts = collapsed.hostsByProjectId?.[project.id]
+    const hasOnlineBinding = projectHosts?.length
+      ? projectHosts.some((target) => target.status === "connected")
+      : !offline
     return projectMenu({
       t,
       previous: projectIds[index - 1],
@@ -259,6 +263,10 @@ export function WorkspaceSidebar({
       reveal:
         !offline && !isRemote
           ? () => void openFolder(project.rootPath).catch(() => openFailed(project.rootPath))
+          : undefined,
+      manageWorktrees:
+        hasOnlineBinding && onManageProjectWorktrees
+          ? () => onManageProjectWorktrees(project.id)
           : undefined,
       rename: manageable ? () => setRenamingId(project.id) : undefined,
       move: (target, place) => reorder(project.id, target, place),
@@ -279,7 +287,10 @@ export function WorkspaceSidebar({
     const projectName = projectNames.get(thread.projectId)
     const host = hostOfThread?.[thread.id]
     const offline = Boolean(host && host.status !== "connected")
-    const showBadge = multiHost && host && hostLayout === "mixed"
+    const showBadge = Boolean(multiHost && host)
+    const showingProject = Boolean(showProject && view.showProject && projectName)
+    const worktreeBranch = thread.worktreeBranch ?? null
+    const compactAgent = showingProject || Boolean(worktreeBranch)
     return (
       <ThreadRow
         key={thread.id}
@@ -287,19 +298,26 @@ export function WorkspaceSidebar({
         active={thread.id === activeThreadId}
         status={threadStatus[thread.id] ?? thread.status ?? "idle"}
         offline={offline}
-        hostBadge={showBadge ? <HostBadge host={host} /> : undefined}
-        // 图标只是装饰；读屏器读 agent 的全名，悬停时也显示全名。
-        detail={
-          <span className="sess-agent" title={agentName}>
-            <AgentIcon agentId={agentId} instanceId={instanceId} name={agentName} size="sm" />
-            <span className="sr-only">{agentName}</span>
-          </span>
-        }
-        description={
-          showProject && view.showProject && projectName ? (
-            <span className="truncate">{projectName}</span>
+        hostBadge={showBadge && host ? <HostBadge host={host} compact /> : undefined}
+        worktree={
+          worktreeBranch ? (
+            <span className="sess-worktree" title={worktreeBranch}>
+              <GitBranch className="ic" aria-hidden="true" />
+              <span className="truncate">{worktreeBranch}</span>
+            </span>
           ) : undefined
         }
+        detail={
+          <span className="sess-agent" title={agentName}>
+            <AgentIcon agentId={agentId} instanceId={instanceId} name={agentName} size="xs" />
+            {compactAgent ? (
+              <span className="sr-only">{agentName}</span>
+            ) : (
+              <span className="truncate">{agentName}</span>
+            )}
+          </span>
+        }
+        description={showingProject ? <span className="truncate">{projectName}</span> : undefined}
         showTime={view.showTime}
         shortcut={index ? formatShortcut(`Mod+${index}`) : null}
         rename={renameFor(thread.id, (title) => onRenameThread?.(thread.id, title))}
@@ -336,9 +354,6 @@ export function WorkspaceSidebar({
     <div className="side-label">
       <span>{label}</span>
       <div className="side-label-actions" data-spread={view.showTime ? "" : undefined}>
-        {multiHost ? (
-          <WorkspaceHostSwitch hostLayout={hostLayout} onChange={setHostLayout} />
-        ) : null}
         <SidebarMenu
           grouping={grouping}
           view={view}
@@ -363,7 +378,7 @@ export function WorkspaceSidebar({
 
   const filtering = filtersActive(view)
   const emptyNote: MessageKey | null =
-    projects.length > 0 && sections.length === 0
+    collapsed.projects.length > 0 && sections.length === 0
       ? view.archived
         ? "sidebar.noArchived"
         : filtering
@@ -384,7 +399,15 @@ export function WorkspaceSidebar({
       if (section.kind === "project") {
         const { project, open } = section
         const pHost = hostOfProject?.[project.id]
-        const pOffline = Boolean(pHost && pHost.status !== "connected")
+        const pHosts = multiHost ? collapsed.hostsByProjectId?.[project.id] : undefined
+        const pOffline =
+          pHosts && pHosts.length > 0
+            ? pHosts.every((item) => item.status !== "connected")
+            : Boolean(pHost && pHost.status !== "connected")
+        const showProjectIndicator =
+          multiHost &&
+          ((pHosts && pHosts.length >= 2) ||
+            Boolean((pHosts?.[0] ?? pHost) && (pHosts?.[0] ?? pHost)?.id !== HOST_LOCAL_ID))
         return (
           <div key={project.id} className="proj-block" {...dropTarget(project.id)}>
             <ProjectRow
@@ -392,15 +415,17 @@ export function WorkspaceSidebar({
               open={open}
               offline={pOffline}
               hostBadge={
-                multiHost && pHost && hostLayout === "mixed" ? (
-                  <HostBadge host={pHost} />
+                showProjectIndicator ? (
+                  <ProjectHostIndicator hosts={pHosts} fallbackHost={pHost} />
                 ) : undefined
               }
               rename={renameFor(project.id, (name) => onRenameProject?.(project.id, name))}
               actions={projectActions(project)}
               onToggle={() => onToggleProject(project.id, !open)}
               onNewThread={() => onNewThread(project.id)}
-              onDragStart={projects.length > 1 ? () => setDragging(project.id) : undefined}
+              onDragStart={
+                collapsed.projects.length > 1 ? () => setDragging(project.id) : undefined
+              }
               onDragEnd={() => {
                 setDragging(null)
                 setDrop(null)
@@ -457,25 +482,7 @@ export function WorkspaceSidebar({
             <EmptyState size="compact" title={t(emptyNote)} />
           </div>
         ) : null}
-        {multiHost && hosts && hostLayout === "host" ? (
-          <WorkspaceHostGroups
-            hosts={hosts}
-            projects={projects}
-            threads={threads}
-            hostOfProject={hostOfProject}
-            hostOfThread={hostOfThread}
-            grouping={grouping}
-            view={view}
-            threadStatus={threadStatus}
-            expandedProjects={expandedProjects}
-            heldThreadId={heldThreadId}
-            now={now}
-            onAddProjectOnHost={onAddProjectOnHost}
-            renderSectionList={renderSectionList}
-          />
-        ) : (
-          renderSectionList(sections, pinnedProjects, true)
-        )}
+        {renderSectionList(sections, pinnedProjects, true)}
         {children}
       </SideScroll>
     </>

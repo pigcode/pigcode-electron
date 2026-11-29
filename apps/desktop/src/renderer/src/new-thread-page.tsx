@@ -1,12 +1,23 @@
-import { DEFAULT_RUNTIME_MODE } from "@pigcode/contracts"
+import {
+  DEFAULT_RUNTIME_MODE,
+  HOST_LOCAL_ID,
+  type AgentFeatures,
+  type GitBranches,
+  type HostSummary,
+} from "@pigcode/contracts"
 /**
- * 新会话草稿页的容器：把项目、agent 与模型、权限接到草稿页；第一次发送时按草稿建会话，再把这条消息发出去。
+ * 新会话草稿页的容器：把项目、运行主机、agent 与模型、权限接到草稿页；第一次发送时按草稿建会话，再把这条消息发出去。
  * 没发出去时文字放回输入框，不会丢。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { useThreadOptions } from "./thread-options"
-import type { AgentFeatures, GitBranches, HostSummary, WorktreeStart } from "@pigcode/contracts"
-import { useAppStore, useContributions } from "@pigcode/client-runtime"
+import {
+  CONNECTION_CLOSED,
+  RpcCallError,
+  useAppStore,
+  useContributions,
+  type LogicalProjectGroup,
+} from "@pigcode/client-runtime"
 import { NewThreadView } from "@pigcode/ui-chat"
 import {
   captureComposerDraft,
@@ -16,11 +27,12 @@ import {
   type ComposerModelCatalog,
   type ComposerSubmitOptions,
 } from "@pigcode/ui-composer"
-import { HostPickerMenu, useLocale } from "@pigcode/ui-primitives"
+import { HostPickerMenu, useLocale, type HostPickerOption } from "@pigcode/ui-primitives"
 import { useAgentCommandsLoader } from "./agent-commands"
 import { useDefaultInstanceId } from "./agents"
 import type { CoreDeps } from "./chat-container"
 import { DraftWorkspaceControls } from "./draft-workspace-controls"
+import { submitDesktopMessage } from "./desktop-message-recovery"
 import { ThreadWorkspaceDetails } from "./thread-workspace-details"
 import { useDraftBranches } from "./use-draft-branches"
 import { projectFilePaths } from "./workspace-actions"
@@ -31,6 +43,7 @@ import {
   updateDraftOptions,
   selectDraftAgent,
   useDraftOptions,
+  type DraftWorktree,
 } from "./new-thread-draft"
 
 /** 内置的「添加项目」命令；草稿页的项目菜单借它打开添加项目对话框。 */
@@ -44,7 +57,11 @@ interface NewThreadPageProps {
   deps: CoreDeps
   hosts?: readonly HostSummary[] | undefined
   activeHost?: HostSummary | undefined
+  logicalProjects?: readonly LogicalProjectGroup[] | undefined
   onSelectHost?: ((hostId: string) => void) | undefined
+  onSelectProjectTarget?: ((hostId: string, projectId: string) => void) | undefined
+  onBindProjectOnHost?: ((hostId: string, projectName?: string) => void) | undefined
+  onAddHost?: (() => void) | undefined
   agents: readonly ComposerAgent[]
   catalog: ComposerModelCatalog
   onLoadModels: (agentId: string) => void
@@ -62,14 +79,19 @@ interface NewThreadPageProps {
 export function NewThreadPage(props: NewThreadPageProps) {
   const state = useAppStore(props.deps.store)
   const projectId = draftProjectId(state)
-  return <ProjectDraft key={projectId} {...props} projectId={projectId} />
+  const draftKey = `${props.activeHost?.id ?? HOST_LOCAL_ID}:${projectId ?? "none"}`
+  return <ProjectDraft key={draftKey} {...props} projectId={projectId} />
 }
 
 function ProjectDraft({
   deps,
   hosts,
   activeHost,
+  logicalProjects,
   onSelectHost,
+  onSelectProjectTarget,
+  onBindProjectOnHost,
+  onAddHost,
   agents,
   catalog,
   onLoadModels,
@@ -89,20 +111,30 @@ function ProjectDraft({
   const defaultInstanceId = useDefaultInstanceId(deps.connection, state.agentRevision, connected)
   const options = useDraftOptions()
   const [pending, setPending] = useState(false)
-  const [worktree, setWorktree] = useState<WorktreeStart | null>(null)
-  const [failure, setFailure] = useState<string | null>(null)
+  const [worktree, setWorktree] = useState<DraftWorktree>(null)
+  const [failure, setFailure] = useState<{ message: string; invalidBranch: boolean } | null>(null)
+  const branchErrorId = useId()
   const [switching, setSwitching] = useState(false)
   const busy = useRef(false)
+  const current = useRef(false)
+  const pendingCreationId = useRef<string | null>(null)
+  useEffect(() => {
+    current.current = true
+    return () => {
+      current.current = false
+    }
+  }, [])
   const project = state.projects.find((item) => item.id === projectId)
   const git = useDraftBranches(deps.connection, connected ? projectId : null)
-  const needsBase = worktree !== null && !worktree.baseRef && !git.branches?.head
+  const newWorktree = worktree && !("worktreeId" in worktree) ? worktree : null
+  const needsBase = newWorktree && !newWorktree.baseRef && !git.branches?.head
   const threadChoices = useThreadOptions(state.threads, state.projects, null, projectId)
 
   // 选过的实例停用、删除或卸载以后退回默认实例。
-  const chosenGone =
-    options.instanceId !== null &&
-    agents.length > 0 &&
-    !agents.some((agent) => agent.id === options.instanceId)
+  const chosenAgent = agents.find(
+    (agent) => agent.id === options.instanceId && agent.agentId === options.agentId,
+  )
+  const chosenGone = options.instanceId !== null && agents.length > 0 && !chosenAgent
   useEffect(() => {
     if (chosenGone)
       updateDraftOptions({
@@ -111,8 +143,8 @@ function ProjectDraft({
         modelId: null,
       })
   }, [chosenGone])
-  const instanceId = (chosenGone ? null : options.instanceId) ?? defaultInstanceId
-  const modelId = options.instanceId && !chosenGone ? options.modelId : null
+  const instanceId = chosenAgent?.id ?? defaultInstanceId
+  const modelId = chosenAgent ? options.modelId : null
   const selectedAgent = agents.find((agent) => agent.id === instanceId)
   const selectedFeatures = selectedAgent ? featuresByAgent[selectedAgent.agentId] : undefined
 
@@ -148,14 +180,47 @@ function ProjectDraft({
     setFailure(null)
     let threadId: string | null = null
     try {
-      threadId = (await materializeDraft(deps.connection, deps.store, locale, worktree)).id
-      await deps.connection.openThread(threadId)
-      await deps.connection.startRun(threadId, text, submitOptions)
+      pendingCreationId.current ??= crypto.randomUUID()
+      const thread = await materializeDraft(deps.connection, deps.store, locale, {
+        worktree,
+        requestId: pendingCreationId.current,
+        isCurrent: () => current.current,
+        selection: {
+          ...options,
+          instanceId: chosenAgent?.id ?? null,
+          agentId: chosenAgent?.agentId ?? null,
+          modelId,
+        },
+      })
+      threadId = thread.id
+      pendingCreationId.current = null
+      if (deps.store.getSnapshot().activeThreadId === threadId) {
+        await deps.connection.openThread(threadId)
+      }
+      await submitDesktopMessage(
+        deps.connection,
+        thread.id,
+        text,
+        submitOptions,
+        (error) => deps.store.update({ error: messageOf(error) }),
+        () => restore(thread.id),
+      )
     } catch (error) {
+      if (!(error instanceof RpcCallError && error.code === CONNECTION_CLOSED)) {
+        pendingCreationId.current = null
+      }
       // 还没建成会话时放回草稿；建成了就放进新会话的输入框。
       restore(threadId ?? NEW_THREAD_DRAFT_KEY)
-      if (worktree && !threadId) setFailure(messageOf(error))
-      else deps.store.update({ error: messageOf(error) })
+      if (worktree && !threadId) {
+        const invalidBranch =
+          newWorktree !== null &&
+          error instanceof RpcCallError &&
+          error.code === "GIT_INVALID_BRANCH_NAME"
+        setFailure({
+          invalidBranch,
+          message: invalidBranch ? t("hostError.GIT_INVALID_BRANCH_NAME") : messageOf(error),
+        })
+      } else deps.store.update({ error: messageOf(error) })
     } finally {
       busy.current = false
       setPending(false)
@@ -180,14 +245,18 @@ function ProjectDraft({
   }
 
   const workspaceStatus =
-    pending && worktree ? (
+    pending && newWorktree ? (
       <p className="draft-workspace-status" role="status">
         {t("newThread.worktree.creating")}
       </p>
     ) : failure ? (
-      <div className="draft-workspace-status error-text" role="alert">
-        <span>{t("newThread.worktree.failed")}</span>
-        <span>{failure}</span>
+      <div
+        className="draft-workspace-status error-text"
+        role="alert"
+        id={failure.invalidBranch ? branchErrorId : undefined}
+      >
+        {!failure.invalidBranch ? <span>{t("newThread.worktree.failed")}</span> : null}
+        <span>{failure.message}</span>
       </div>
     ) : git.error && !git.branches ? (
       <p className="draft-workspace-status hint" title={git.error}>
@@ -195,22 +264,99 @@ function ProjectDraft({
       </p>
     ) : null
 
+  const selectableProjects = useMemo(() => {
+    if (!logicalProjects || logicalProjects.length === 0) return state.projects
+    const hostId = activeHost?.id ?? HOST_LOCAL_ID
+    return logicalProjects.map((group) => group.bindings[hostId]?.project ?? group.primary.project)
+  }, [logicalProjects, state.projects, activeHost?.id])
+
+  const currentGroup = useMemo(() => {
+    if (!logicalProjects || !projectId) return undefined
+    return logicalProjects.find((group) =>
+      Object.values(group.bindings).some((binding) => binding.project.id === projectId),
+    )
+  }, [logicalProjects, projectId])
+
+  const hostOptions = useMemo<HostPickerOption[] | undefined>(() => {
+    if (!hosts || hosts.length === 0 || !currentGroup) return undefined
+    return hosts.map((host) => {
+      const binding = currentGroup.bindings[host.id]
+      const offline = host.status !== "connected"
+      if (binding) {
+        const channelMeta =
+          host.id === HOST_LOCAL_ID
+            ? t("hosts.localTag")
+            : t(`settings.remoteHosts.channel.${host.channel}`)
+        return {
+          host,
+          ready: !offline,
+          detail: binding.project.rootPath,
+          meta: offline ? t("hosts.offlineBadge") : channelMeta,
+          disabled: offline,
+        }
+      }
+      if (!offline && onBindProjectOnHost) {
+        return {
+          host,
+          ready: false,
+          meta: t("hosts.setupProjectDir"),
+          onAction: () => onBindProjectOnHost(host.id, currentGroup.name),
+        }
+      }
+      return {
+        host,
+        ready: false,
+        meta: t("hosts.offlineBadge"),
+        disabled: true,
+      }
+    })
+  }, [hosts, currentGroup, onBindProjectOnHost, t])
+
+  function handleSelectProject(id: string): void {
+    const targetGroup = logicalProjects?.find((group) =>
+      Object.values(group.bindings).some((binding) => binding.project.id === id),
+    )
+    const hostId = activeHost?.id ?? HOST_LOCAL_ID
+    const onActive = targetGroup?.bindings[hostId]
+    if (onActive) {
+      deps.store.update({ activeProjectId: onActive.project.id })
+      return
+    }
+    if (targetGroup && onSelectProjectTarget) {
+      onSelectProjectTarget(targetGroup.primary.host.id, targetGroup.primary.project.id)
+      return
+    }
+    deps.store.update({ activeProjectId: id })
+  }
+
+  function handleSelectHost(nextHostId: string): void {
+    const binding = currentGroup?.bindings[nextHostId]
+    if (binding && onSelectProjectTarget) {
+      onSelectProjectTarget(nextHostId, binding.project.id)
+      return
+    }
+    onSelectHost?.(nextHostId)
+  }
+
   return (
     <NewThreadView
-      projects={state.projects}
+      projects={selectableProjects}
       projectId={projectId}
-      onSelectProject={(id) => deps.store.update({ activeProjectId: id })}
+      onSelectProject={handleSelectProject}
       onAddProject={() =>
         void registeredCommands.find((command) => command.id === ADD_PROJECT_COMMAND)?.run()
       }
       hostControls={
-        hosts && hosts.length >= 2 && activeHost && onSelectHost ? (
+        hosts && hosts.length > 0 && activeHost && onSelectHost ? (
           <div className="composer-host-select">
             <HostPickerMenu
               hosts={hosts}
               value={activeHost.id}
-              onChange={onSelectHost}
+              options={hostOptions}
+              onChange={handleSelectHost}
+              onAddHost={onAddHost}
               onlineOnly
+              disabled={pending || switching}
             />
           </div>
         ) : undefined
@@ -218,6 +364,9 @@ function ProjectDraft({
       workspaceControls={
         project ? (
           <DraftWorkspaceControls
+            connection={deps.connection}
+            projectId={project.id}
+            branchErrorId={failure?.invalidBranch ? branchErrorId : undefined}
             branches={git.branches}
             worktree={worktree}
             disabled={!connected || pending || switching}
@@ -228,6 +377,8 @@ function ProjectDraft({
               )
             }
             onWorktree={(next) => {
+              if (busy.current) return
+              pendingCreationId.current = null
               setWorktree(next)
               setFailure(null)
             }}
@@ -264,7 +415,7 @@ function ProjectDraft({
       peekAttachment={peekAttachment}
       supportsImages={selectedFeatures?.images}
       onSubmit={(text, submitOptions) => void submit(text, submitOptions)}
-      pending={pending || switching || needsBase}
+      pending={pending || switching || Boolean(needsBase)}
       {...(focusKey !== undefined ? { focusKey } : {})}
       details={
         project ? (

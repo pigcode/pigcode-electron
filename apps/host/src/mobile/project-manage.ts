@@ -10,6 +10,9 @@ import { basename, dirname, join, relative, sep } from "node:path"
 import {
   MOBILE_PROJECT_BROWSE_LIMIT,
   MOBILE_PROJECT_SHORTCUT_LIMIT,
+  MOBILE_WORKTREE_LABEL_LIMIT,
+  MOBILE_WORKTREE_LIMIT,
+  MOBILE_WORKTREE_REF_LIMIT,
   isValidMobileHomeRelPath,
   mobileProjectAddParams,
   mobileProjectAddResult,
@@ -24,15 +27,25 @@ import {
   mobileProjectRemoveResult,
   mobileProjectRenameParams,
   mobileProjectRenameResult,
+  mobileProjectWorktreeCreateParams,
+  mobileProjectWorktreeItem,
+  mobileProjectWorktreeMethods,
+  mobileProjectWorktreeOptions,
+  mobileProjectWorktreeOptionsParams,
+  mobileProjectWorktreeRemoveParams,
   type MobileManagedProject,
   type MobileProjectDirEntry,
   type MobileProjectShortcut,
   type Project,
+  type ProjectWorktree,
   type RpcRequest,
 } from "@pigcode/contracts"
-import { mobileParams as params, MobileRequestError } from "./request-error"
+import { mobileParams as params, MobileRequestError, mobileWorktreeError } from "./request-error"
 
 export const mobileProjectRequests = new Set<string>(Object.values(mobileProjectMethods))
+export const mobileProjectWorktreeRequests = new Set<string>(
+  Object.values(mobileProjectWorktreeMethods),
+)
 
 /** 主目录下明确禁止浏览与添加为项目的敏感路径前缀（POSIX 小写匹配）。 */
 const FORBIDDEN_HOME_PREFIXES: readonly string[] = [
@@ -139,15 +152,105 @@ export class MobileProjectManage {
         const parsed = params(mobileProjectRemoveParams, request.params)
         return this.remove(parsed.projectId)
       }
+      case mobileProjectWorktreeMethods.options:
+      case mobileProjectWorktreeMethods.create:
+      case mobileProjectWorktreeMethods.remove:
+        return this.worktrees(request)
       default:
         throw new MobileRequestError("METHOD_NOT_AVAILABLE")
     }
   }
 
+  private async worktrees(request: RpcRequest) {
+    const service = this.ctx.get("worktrees")
+    const git = this.ctx.get("git")
+    if (!service || !git) throw new MobileRequestError("METHOD_NOT_AVAILABLE")
+    switch (request.method) {
+      case mobileProjectWorktreeMethods.options: {
+        const { projectId } = params(mobileProjectWorktreeOptionsParams, request.params)
+        const project = this.requireProject(projectId)
+        const branches = await git.branches(projectId)
+        const all = branches ? await service.listProject(projectId) : []
+        this.requireDevice()
+        this.requireProject(projectId)
+        const preferredBase = branches?.defaultBaseRef
+        const defaultBaseRef =
+          preferredBase && preferredBase.length <= MOBILE_WORKTREE_LABEL_LIMIT
+            ? preferredBase
+            : branches?.head
+              ? "HEAD"
+              : undefined
+        const refs = [
+          ...new Set([
+            ...(defaultBaseRef ? [defaultBaseRef] : []),
+            ...(branches?.head ? ["HEAD"] : []),
+            ...(branches?.localBranches.map((branch) => `refs/heads/${branch}`) ?? []),
+            ...(branches?.remoteBranches.map((branch) => `refs/remotes/${branch}`) ?? []),
+          ]),
+        ]
+        const visibleRefs = refs.filter((ref) => ref.length <= MOBILE_WORKTREE_LABEL_LIMIT)
+        return mobileProjectWorktreeOptions.parse({
+          displayPath: formatDisplayPath(this.homeReal, project.rootPath).slice(0, 512),
+          isGitRepo: branches !== null,
+          currentBranch: branches?.currentBranch?.slice(0, MOBILE_WORKTREE_LABEL_LIMIT) ?? null,
+          defaultBaseRef,
+          baseRefs: visibleRefs.slice(0, MOBILE_WORKTREE_REF_LIMIT),
+          worktrees: all.slice(0, MOBILE_WORKTREE_LIMIT).map((item) => this.mapWorktree(item)),
+          truncated:
+            all.length > MOBILE_WORKTREE_LIMIT ||
+            refs.length > MOBILE_WORKTREE_REF_LIMIT ||
+            visibleRefs.length !== refs.length,
+        })
+      }
+      case mobileProjectWorktreeMethods.create: {
+        const { projectId, ...start } = params(mobileProjectWorktreeCreateParams, request.params)
+        this.requireProject(projectId)
+        try {
+          const item = await service.createProject(projectId, start, this.requireDevice)
+          this.requireDevice()
+          return this.mapWorktree(item)
+        } catch (error) {
+          throw mobileWorktreeError(error, "WORKTREE_CREATE_FAILED")
+        }
+      }
+      case mobileProjectWorktreeMethods.remove: {
+        const { projectId, worktreeId } = params(mobileProjectWorktreeRemoveParams, request.params)
+        this.requireProject(projectId)
+        try {
+          await service.removeProjectWorktree(projectId, worktreeId, this.requireDevice)
+          this.requireDevice()
+          return { removed: true }
+        } catch (error) {
+          throw mobileWorktreeError(error, "WORKTREE_REMOVE_FAILED")
+        }
+      }
+      default:
+        throw new MobileRequestError("METHOD_NOT_AVAILABLE")
+    }
+  }
+
+  private requireProject(projectId: string): Project {
+    const project = this.ctx.projects.list().find(({ id }) => id === projectId)
+    if (!project) throw new MobileRequestError("RESOURCE_NOT_AVAILABLE")
+    return project
+  }
+
+  private mapWorktree(item: ProjectWorktree) {
+    return mobileProjectWorktreeItem.parse({
+      id: item.id,
+      name: (item.branch ?? basename(item.path)).slice(0, MOBILE_WORKTREE_LABEL_LIMIT),
+      displayPath: formatDisplayPath(this.homeReal, item.path).slice(0, 512),
+      external: item.external,
+      threadCount: item.threadCount,
+    })
+  }
+
   private mapProject(project: Project): MobileManagedProject {
     const threadCount = this.ctx.threads
       .list()
-      .filter((t) => !t.parentThreadId && t.projectId === project.id && t.archivedAt === null).length
+      .filter(
+        (t) => !t.parentThreadId && t.projectId === project.id && t.archivedAt === null,
+      ).length
     return {
       id: project.id,
       name: project.name,
@@ -189,9 +292,7 @@ export class MobileProjectManage {
 
   private buildShortcuts(): MobileProjectShortcut[] {
     const seen = new Set<string>([""])
-    const shortcuts: MobileProjectShortcut[] = [
-      { label: "主目录", relPath: "", displayPath: "~" },
-    ]
+    const shortcuts: MobileProjectShortcut[] = [{ label: "主目录", relPath: "", displayPath: "~" }]
     for (const project of this.ctx.projects.list()) {
       if (shortcuts.length >= MOBILE_PROJECT_SHORTCUT_LIMIT) break
       const real = safeRealpath(project.rootPath)
@@ -199,7 +300,11 @@ export class MobileProjectManage {
       const parent = dirname(real)
       if (parent === this.homeReal || !parent.startsWith(this.homeReal + sep)) continue
       const parentRel = toPosix(relative(this.homeReal, parent))
-      if (seen.has(parentRel) || !isValidMobileHomeRelPath(parentRel) || isForbiddenRelPath(parentRel)) {
+      if (
+        seen.has(parentRel) ||
+        !isValidMobileHomeRelPath(parentRel) ||
+        isForbiddenRelPath(parentRel)
+      ) {
         continue
       }
       seen.add(parentRel)

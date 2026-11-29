@@ -22,6 +22,7 @@ import { ConnectionBanner } from "./connection-banner"
 import { useDesktopReminderNavigation } from "./desktop-reminder-navigation"
 import { UnsavedGuard } from "./unsaved-guard"
 import { NEW_THREAD_DRAFT_KEY, draftProjectId } from "./new-thread-draft"
+import { ProjectWorktreeManager } from "./project-worktree-menu"
 import { AddRemoteHostDialog } from "./remote-hosts-page"
 import { SettingsHostScopeContext } from "./settings-host-scope"
 import { SchedulesView } from "./workspace-pages"
@@ -95,6 +96,17 @@ export function App({ store, connection, plugins, locale, hostPool: providedHost
   const [selectedPage, setSelectedPage] = useState<string>(DEFAULT_SETTINGS_PAGE)
   const [settingsHostId, setSettingsHostId] = useState<string>(HOST_LOCAL_ID)
   const [addHostOpen, setAddHostOpen] = useState(false)
+  const [managedProjectId, setManagedProjectId] = useState<string | null>(null)
+  const [bindProjectReq, setBindProjectReq] = useState<{
+    hostId: string
+    name?: string | undefined
+    seq: number
+  } | null>(null)
+  const requestBindProject = useCallback(
+    (hostId: string, name?: string) =>
+      setBindProjectReq((prev) => ({ hostId, name, seq: (prev?.seq ?? 0) + 1 })),
+    [],
+  )
   const resolvedSettingsHostId = pool.hasSlot(settingsHostId) ? settingsHostId : HOST_LOCAL_ID
   // 选中的设置页被移除（插件停用或卸载）时退回通用页，内容区不留空白。
   const settingsPage = settingsPageOrFallback(settingsPages, selectedPage)
@@ -112,6 +124,10 @@ export function App({ store, connection, plugins, locale, hostPool: providedHost
 
   const { sidebarProjects, sidebarThreads, hostOfProject, hostOfThread, threadStatus } =
     useMultiHostWorkspace(pool, poolSnap)
+  const logicalProjects = useMemo(() => pool.logicalProjects(), [pool, poolSnap.revision])
+  const managedProject = logicalProjects.find((group) =>
+    Object.values(group.bindings).some(({ project }) => project.id === managedProjectId),
+  )
 
   /**
    * 进入新会话草稿（参照 ZCode / Orca）：可指定项目或目标主机；没指定时按默认主机策略回落。
@@ -347,6 +363,7 @@ export function App({ store, connection, plugins, locale, hostPool: providedHost
           setView("settings")
         }}
         onOpenAddHost={() => setAddHostOpen(true)}
+        bindProjectRequest={bindProjectReq}
         threadStatus={threadStatus}
         agentNames={agentNames}
         onToggleRight={toggleRight}
@@ -359,6 +376,7 @@ export function App({ store, connection, plugins, locale, hostPool: providedHost
         onView={setView}
         onSettingsPage={setSelectedPage}
         onNewThread={(projectId) => startDraft(projectId)}
+        onManageProjectWorktrees={setManagedProjectId}
         onBrowseFiles={(projectId) => {
           const ownerId = hostOfProject[projectId]?.id ?? activeSlot.id
           if (ownerId !== activeSlot.id) setActiveHostId(ownerId)
@@ -416,6 +434,14 @@ export function App({ store, connection, plugins, locale, hostPool: providedHost
           activeHost={activeHost}
           onReconnectHost={(hostId) => void window.pigcodeNative?.hosts?.reconnect(hostId)}
         />
+        {managedProject ? (
+          <ProjectWorktreeManager
+            group={managedProject}
+            pool={pool}
+            activeHostId={activeSlot.id}
+            onClose={() => setManagedProjectId(null)}
+          />
+        ) : null}
         <UnsavedGuard />
         <BrowserHost
           browsers={browsers}
@@ -430,7 +456,11 @@ export function App({ store, connection, plugins, locale, hostPool: providedHost
             deps={{ connection: activeConnection, store: activeStore, plugins }}
             hosts={poolSnap.hosts}
             activeHost={activeHost}
+            logicalProjects={logicalProjects}
             onSelectHost={(hostId) => startDraft(undefined, hostId)}
+            onSelectProjectTarget={(hostId, projectId) => startDraft(projectId, hostId)}
+            onBindProjectOnHost={requestBindProject}
+            onAddHost={() => setAddHostOpen(true)}
             rightOpen={rightOpen}
             onToggleRight={toggleRight}
             layoutControls={layoutControls(false)}
@@ -449,6 +479,8 @@ export function App({ store, connection, plugins, locale, hostPool: providedHost
             hostPool={pool}
             preferredHostId={activeSlot.id}
             onOpenThread={(threadId, hostId) => openThread(threadId, hostId)}
+            onAddHost={() => setAddHostOpen(true)}
+            onAddProjectOnHost={(hostId) => requestBindProject(hostId)}
           />
         ) : (
           <AppearanceContext.Provider value={appearance}>

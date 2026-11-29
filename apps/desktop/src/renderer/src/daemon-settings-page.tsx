@@ -3,6 +3,7 @@
  * 按所选主机（本机或在线远程主机）管理主机名称、识别色、Relay 中继连通性与本机防休眠。
  */
 import { useEffect, useId, useState, type FormEvent } from "react"
+import { Check, Copy } from "lucide-react"
 import {
   HOST_LOCAL_ID,
   hostIdentitySchema,
@@ -21,6 +22,7 @@ import {
   SettingPage,
   SettingRow,
   SettingSection,
+  copyText,
   useLocale,
 } from "@pigcode/ui-primitives"
 import { KeepAwakeRow } from "@pigcode/ui-settings"
@@ -62,6 +64,7 @@ export function DaemonSettingsPage({ deps }: { deps: CoreDeps }) {
   const [token, setToken] = useState("")
   const [checkingRelay, setCheckingRelay] = useState(false)
   const [relayStatus, setRelayStatus] = useState<RelayStatus | null>(null)
+  const [cliCopied, setCliCopied] = useState(false)
 
   useEffect(() => {
     setNameInput(targetHost.name)
@@ -185,24 +188,27 @@ export function DaemonSettingsPage({ deps }: { deps: CoreDeps }) {
               ) : undefined
             }
           >
-            <Input
-              id={nameId}
-              value={nameInput}
-              maxLength={80}
-              disabled={!targetConnected || nameSaving}
-              placeholder={t("settings.daemon.hostNamePlaceholder")}
-              onChange={(event) => {
-                setNameInput(event.target.value)
-                setNameSaved(false)
-              }}
-            />
-            <Button
-              type="submit"
-              size="sm"
-              disabled={!targetConnected || nameSaving || !nameInput.trim()}
-            >
-              {t("settings.daemon.saveName")}
-            </Button>
+            <div className="host-inline-control">
+              <Input
+                id={nameId}
+                className="host-setting-input"
+                value={nameInput}
+                maxLength={80}
+                disabled={!targetConnected || nameSaving}
+                placeholder={t("settings.daemon.hostNamePlaceholder")}
+                onChange={(event) => {
+                  setNameInput(event.target.value)
+                  setNameSaved(false)
+                }}
+              />
+              <Button
+                type="submit"
+                size="sm"
+                disabled={!targetConnected || nameSaving || !nameInput.trim()}
+              >
+                {t("settings.daemon.saveName")}
+              </Button>
+            </div>
           </SettingRow>
 
           <SettingRow title={t("settings.daemon.badgeColor")}>
@@ -237,7 +243,7 @@ export function DaemonSettingsPage({ deps }: { deps: CoreDeps }) {
           >
             <Input
               id={addressId}
-              className="mono"
+              className="mono host-setting-input"
               placeholder="wss://relay.example.com"
               autoComplete="off"
               spellCheck={false}
@@ -249,6 +255,7 @@ export function DaemonSettingsPage({ deps }: { deps: CoreDeps }) {
           <SettingRow title={<label htmlFor={tokenId}>{t("settings.mobileRelay.token")}</label>}>
             <Input
               id={tokenId}
+              className="host-setting-input"
               type="password"
               autoComplete="new-password"
               spellCheck={false}
@@ -278,7 +285,9 @@ export function DaemonSettingsPage({ deps }: { deps: CoreDeps }) {
       </form>
 
       {isLocal ? (
-        <KeepAwakeRow />
+        <SettingSection plain>
+          <KeepAwakeRow />
+        </SettingSection>
       ) : (
         <SettingSection>
           <SettingRow title={t("settings.daemon.keepAwakeLocalOnly")} />
@@ -301,9 +310,24 @@ export function DaemonSettingsPage({ deps }: { deps: CoreDeps }) {
             value={<span className="mono">{hostKey.slice(0, 16)}…</span>}
           />
         ) : null}
-        <SettingRow title={t("settings.daemon.cliTip")}>
+        <div className="host-cli-panel">
+          <div className="host-cli-head">
+            <span>{t("settings.daemon.cliTip")}</span>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void copyText(HEADLESS_QUICK_COMMANDS).then(() => setCliCopied(true))}
+            >
+              {cliCopied ? (
+                <Check className="ic ic-sm" aria-hidden="true" />
+              ) : (
+                <Copy className="ic ic-sm" aria-hidden="true" />
+              )}
+              {cliCopied ? t("hosts.copiedCommands") : t("hosts.copyCommands")}
+            </Button>
+          </div>
           <pre className="host-cli-code">{HEADLESS_QUICK_COMMANDS}</pre>
-        </SettingRow>
+        </div>
       </SettingSection>
     </SettingPage>
   )

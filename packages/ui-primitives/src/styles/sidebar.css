@@ -176,7 +176,7 @@
   position: relative;
 }
 .proj-block + .proj-block {
-  margin-top: 10px;
+  margin-top: var(--space-7);
 }
 /* 拖动调整项目顺序：被拖的项目淡下去，落点在项目之间的空隙里画一条强调色的线 */
 .proj-block[data-dragging] {
@@ -187,7 +187,7 @@
   position: absolute;
   inset-inline: var(--space-3);
   border-top: 2px solid var(--accent);
-  border-radius: 1px;
+  border-radius: var(--r-2xs);
   pointer-events: none;
 }
 .proj-block[data-drop="before"]::before {
@@ -200,9 +200,39 @@
 .proj-block[data-drop="after"]::before {
   bottom: calc(var(--space-3) * -1);
 }
-.proj-row,
-.sess {
+.proj-row {
   margin-bottom: var(--space-1);
+}
+.proj-row > .list-row-meta {
+  transition: opacity var(--t-fast);
+}
+.proj-row > .list-row-actions {
+  position: absolute;
+  right: var(--space-3);
+  top: 50%;
+  transform: translateY(-50%);
+}
+.proj-row:hover > .list-row-meta,
+.proj-row:has(:focus-visible) > .list-row-meta {
+  opacity: 0;
+}
+.proj-row .list-row-title {
+  color: var(--fg);
+  font-weight: 500;
+}
+.proj-row .proj-folder {
+  color: var(--fg-2);
+}
+.proj-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-left: var(--space-2);
+}
+.recent-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
 }
 .icon-btn.proj-add {
   width: var(--control-xs);
@@ -219,53 +249,144 @@
   background: none;
   color: var(--fg);
 }
-/* 会话行：状态点（运行中是点阵）占和文件夹图标一样宽的一格，标题与项目名对齐，右侧常驻 agent 缩写与时间 */
+/* Orca 风格双层工作区会话卡：左列状态轨道对齐标题行，第一行全宽标题 + 时间，第二行主机胶囊 + Agent 元信息 */
+.sess {
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--r-block);
+}
+.sess.is-active {
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-raised);
+}
+.sess.is-active:focus-visible {
+  box-shadow:
+    inset 0 0 0 1px var(--border-focus),
+    var(--shadow-raised);
+}
+.sess-lane {
+  height: var(--lh-md);
+}
 .sess .status-dot {
   width: var(--icon-md);
   height: var(--icon-md);
 }
-/* 长标题在右侧渐隐，而不是用省略号截断；标题较短时渐隐区落在空白处。 */
+.sess-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.sess-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  height: var(--lh-md);
+}
+/* 长标题在右侧渐隐，而不是用省略号截断；已读空闲会话略降字重与对比（参照 Orca dimWhenRead），让活跃/未读/运行中脱颖而出 */
 .list-row-title.sess-title {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: clip;
-  -webkit-mask-image: linear-gradient(90deg, var(--mask-fill) calc(100% - 28px), transparent);
-  mask-image: linear-gradient(90deg, var(--mask-fill) calc(100% - 28px), transparent);
+  color: var(--fg-2);
+  font-weight: 400;
+  -webkit-mask-image: linear-gradient(90deg, var(--mask-fill) calc(100% - 24px), transparent);
+  mask-image: linear-gradient(90deg, var(--mask-fill) calc(100% - 24px), transparent);
 }
-/* 会话所用 agent 的图标：和 t3code 一样调淡，不和标题抢视线；选中或悬停的行恢复 */
-.sess-agent {
-  display: inline-flex;
-  flex: none;
-  opacity: 0.6;
+.sess:hover .sess-title,
+.sess.is-active .sess-title,
+.sess[data-unread] .sess-title,
+.sess[data-status="running"] .sess-title,
+.sess[data-status="queued"] .sess-title,
+.sess[data-status="waiting-approval"] .sess-title,
+.sess[data-status="failed"] .sess-title {
+  color: var(--fg);
+  font-weight: 500;
 }
-.sess:hover .sess-agent,
-.sess.is-active .sess-agent {
-  opacity: 0.9;
-}
-/* 两行的会话行（标题下面是项目名）：状态点和右侧的图标、时间跟着标题那一行，不夹在两行中间（照 Cursor） */
-.sess:has(.list-row-desc) {
-  align-items: flex-start;
-}
-.sess:has(.list-row-desc) > :is(.list-row-leading, .list-row-meta) {
-  height: var(--lh-md);
-}
-/* 已归档的会话淡一档（照 Cursor），正在看的那一行照常 */
+/* 已归档的会话淡一档，正在看的那一行照常 */
 .sess[data-archived]:not(.is-active) .sess-title {
   color: var(--muted);
+  font-weight: 400;
 }
 .sess time {
   flex: none;
   color: var(--muted);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-2xs);
   font-variant-numeric: tabular-nums;
+}
+/* 第二行元信息轨道：主机胶囊 + Agent 标识 +（非项目分组时的）项目名 */
+.sess-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-2xs);
+}
+.sess-meta > .host-chip {
+  flex: none;
+}
+/* 绑定独立 Git worktree 时的分支标识，参照 Orca 卡片第二行 */
+.sess-worktree {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-2xs);
+}
+.sess-worktree > .ic {
+  flex: none;
+  width: var(--icon-xs);
+  height: var(--icon-xs);
+  opacity: 0.75;
+}
+.sess:hover .sess-worktree,
+.sess.is-active .sess-worktree {
+  color: var(--fg-2);
+}
+/* 会话所用 agent 的图标与名称：静谧呈现，悬停或选中时略提亮 */
+.sess-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--muted);
+  opacity: 0.85;
+}
+.sess:hover .sess-agent,
+.sess.is-active .sess-agent {
+  color: var(--fg-2);
+  opacity: 1;
+}
+.sess-project {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  line-height: var(--lh-2xs);
+}
+.sess-project::before {
+  content: "·";
+  flex: none;
+  color: var(--faint);
 }
 /* 右键菜单的触发区只是包住项目行或会话行，不参与布局；菜单打开期间那一行的样子在 list-rows.css */
 .row-menu-area {
   display: block;
 }
-/* 按住 ⌘/Ctrl 时，前九个会话右侧的数字快捷键；选中的会话底色已经是灰的，键帽换成白底 */
+/* 按住 ⌘/Ctrl 时，前九个会话右侧的数字快捷键；选中卡片为浅亮面，键帽用次级底色拉开层次 */
 .sess.is-active .sess-kbd {
-  background: var(--surface-raised);
+  background: var(--field);
 }
 /* 重命名时标题换成输入框，状态点或文件夹图标留在原位；聚焦的描边画成内阴影，和别的输入框一样 */
 .is-editing > .list-row-title {
@@ -287,10 +408,10 @@
   font-size: var(--fs-md);
   outline: none;
 }
-/* 没有会话时的空状态和会话标题对齐：行内边距 + 状态点的宽度 + 间距 */
+/* 没有会话时的空状态和会话卡片的标题列对齐 */
 .sidebar .proj-sessions > .empty-state,
 .sidebar .recent-sessions > .empty-state {
-  padding-left: calc(var(--space-4) * 2 + var(--icon-md));
+  padding-left: calc(var(--space-4) + var(--icon-md) + var(--space-3));
 }
 
 /* ─── 底部一行：账户与设置 ─────────────────────────────── */

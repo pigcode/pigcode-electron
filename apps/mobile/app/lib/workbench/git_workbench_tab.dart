@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 
 import '../composer/composer_tokens.dart';
+import '../manage/manage_utils.dart';
 import '../mobile_glass.dart';
 import '../theme_colors.dart';
 import '../timeline/relative_time.dart';
@@ -24,6 +25,9 @@ class GitWorkbenchTab extends StatefulWidget {
 
   static const createWorktreeButtonKey = ValueKey('git-create-worktree');
   static const removeWorktreeButtonKey = ValueKey('git-remove-worktree');
+  static const useProjectDirectoryButtonKey = ValueKey(
+    'git-use-project-directory',
+  );
   static const createCheckpointButtonKey = ValueKey('git-create-checkpoint');
   static ValueKey<String> switchWorktreeKey(String id) =>
       ValueKey('git-switch-worktree-$id');
@@ -132,18 +136,28 @@ class _GitWorkbenchTabState extends State<GitWorkbenchTab> {
   }
 
   Future<void> _switchWorktree(MobileWorktreeItem item) async {
-    if (_acting || widget.threadBusy || item.active) return;
-    setState(() => _acting = true);
-    try {
+    if (item.active) return;
+    await _switchWorkspace(() async {
       await widget.connection.workbenchWrite.switchWorktree(
         threadId: widget.threadId,
         worktreeId: item.id,
       );
+    }, '已切换到 ${item.branch ?? item.name}');
+  }
+
+  Future<void> _switchWorkspace(
+    Future<void> Function() select,
+    String message,
+  ) async {
+    if (_acting || widget.threadBusy) return;
+    setState(() => _acting = true);
+    try {
+      await select();
       if (!mounted) return;
       widget.onWorkspaceMutated?.call();
       await _load();
       if (!mounted) return;
-      _showNotice('已切换到 ${item.branch ?? item.name}');
+      _showNotice(message);
     } catch (error) {
       if (!mounted) return;
       _showNotice(workbenchErrorMessage(error, fallback: '切换 Worktree 失败。'));
@@ -163,7 +177,7 @@ class _GitWorkbenchTabState extends State<GitWorkbenchTab> {
         return MobileGlassDialog(
           title: const Text('移除当前 Worktree？'),
           content: Text(
-            '将强制移除「${item.branch ?? item.name}」对应的工作树目录并切回主工作区，该目录内未提交的改动会丢失。',
+            '将移除「${item.branch ?? item.name}」的工作目录并切回项目文件夹。Git 分支会保留。',
           ),
           actions: [
             TextButton(
@@ -344,6 +358,10 @@ class _GitWorkbenchTabState extends State<GitWorkbenchTab> {
 
     final worktrees = _worktrees?.worktrees ?? const <MobileWorktreeItem>[];
     final mainActive = _worktrees?.mainActive ?? true;
+    final canRemoveActive = _worktrees?.canRemoveActive ?? true;
+    final supportsProjectWorktrees = connectionSupportsProjectWorktrees(
+      widget.connection,
+    );
     final checkpoints =
         (_checkpoints?.checkpoints ?? const <MobileCheckpointItem>[]).reversed
             .toList(growable: false);
@@ -432,7 +450,7 @@ class _GitWorkbenchTabState extends State<GitWorkbenchTab> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '主工作区',
+                            supportsProjectWorktrees ? '项目文件夹' : '主工作区',
                             style: TimelineType.contentStyle(
                               colors.foreground,
                               weight: FontWeight.w500,
@@ -441,6 +459,8 @@ class _GitWorkbenchTabState extends State<GitWorkbenchTab> {
                           Text(
                             mainActive
                                 ? '当前会话正在项目主目录工作'
+                                : supportsProjectWorktrees
+                                ? '当前会话使用 worktree'
                                 : '移除活动 Worktree 后切回主工作区',
                             style: TimelineType.smallStyle(colors.muted),
                           ),
@@ -448,6 +468,22 @@ class _GitWorkbenchTabState extends State<GitWorkbenchTab> {
                       ),
                     ),
                     if (mainActive) _StatusPill(label: '使用中', accent: true),
+                    if (!mainActive && supportsProjectWorktrees)
+                      OutlinedButton(
+                        key: GitWorkbenchTab.useProjectDirectoryButtonKey,
+                        onPressed: (_acting || widget.threadBusy)
+                            ? null
+                            : () => unawaited(
+                                _switchWorkspace(
+                                  () => widget.connection.workbenchWrite
+                                      .useProjectDirectory(
+                                        threadId: widget.threadId,
+                                      ),
+                                  '已切回项目文件夹',
+                                ),
+                              ),
+                        child: const Text('切回'),
+                      ),
                   ],
                 ),
                 for (final item in worktrees) ...[
@@ -480,16 +516,17 @@ class _GitWorkbenchTabState extends State<GitWorkbenchTab> {
                       ),
                       if (item.active) ...[
                         _StatusPill(label: '使用中', accent: true),
-                        TextButton(
-                          key: GitWorkbenchTab.removeWorktreeButtonKey,
-                          style: TextButton.styleFrom(
-                            foregroundColor: colors.error,
+                        if (canRemoveActive)
+                          TextButton(
+                            key: GitWorkbenchTab.removeWorktreeButtonKey,
+                            style: TextButton.styleFrom(
+                              foregroundColor: colors.error,
+                            ),
+                            onPressed: (_acting || widget.threadBusy)
+                                ? null
+                                : () => unawaited(_confirmRemoveWorktree(item)),
+                            child: const Text('移除'),
                           ),
-                          onPressed: (_acting || widget.threadBusy)
-                              ? null
-                              : () => unawaited(_confirmRemoveWorktree(item)),
-                          child: const Text('移除'),
-                        ),
                       ] else
                         OutlinedButton(
                           key: GitWorkbenchTab.switchWorktreeKey(item.id),

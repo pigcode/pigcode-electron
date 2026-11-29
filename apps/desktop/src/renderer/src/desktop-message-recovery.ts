@@ -67,10 +67,12 @@ export async function submitDesktopMessage(
   text: string,
   options: SendOptions,
   fail: (error: unknown) => void,
+  restoreOnFailure?: () => void,
 ): Promise<void> {
-  const restoreDraft = captureComposerDraft(threadId)
+  const restoreDraft = restoreOnFailure ? null : captureComposerDraft(threadId)
+  const restore = restoreOnFailure ?? (() => restoreDraft?.(threadId))
   if (pending.some((submission) => submission.threadId === threadId)) {
-    queueMicrotask(() => restoreDraft(threadId))
+    queueMicrotask(restore)
     return
   }
   const commandId = crypto.randomUUID()
@@ -79,7 +81,7 @@ export async function submitDesktopMessage(
     text,
     commandId,
     options: { ...options, commandId },
-    restore: () => restoreDraft(threadId),
+    restore,
   }
   try {
     await connection.startRun(threadId, text, send.options)

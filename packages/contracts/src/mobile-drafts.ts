@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { attachmentIdsSchema } from "./attachments"
-import { reasoningEffortSchema } from "./domain"
+import { reasoningEffortSchema, worktreeStartSchema } from "./domain"
 import { mobileCommandTextLimit } from "./mobile-commands"
 import { mobileThreadReference, mobileThreadReferences } from "./mobile-composer"
 import { runtimeModeSchema } from "./runtime-modes"
@@ -13,6 +13,7 @@ export const mobileDraftMethods = {
 
 const key = z.string().min(1)
 const accentColor = z.string().regex(/^#[\da-f]{6}$/i)
+const mobileDraftWorktreeStart = worktreeStartSchema.strict()
 export const mobileDraftOptionsParams = z.strictObject({})
 export const mobileDraftModelParams = z.strictObject({ instanceId: key })
 export const legacyMobileDraftCreateParams = mobileDraftModelParams.extend({
@@ -36,7 +37,10 @@ export const mobileDraftCreateParams = z
     planMode: z.boolean().optional(),
     references: mobileThreadReferences.optional(),
     attachmentIds: attachmentIdsSchema.optional(),
+    worktree: mobileDraftWorktreeStart.optional(),
+    worktreeId: key.max(128).optional(),
   })
+  .refine((value) => !(value.worktree && value.worktreeId), "Choose one worktree target")
   .refine((value) => /\S/.test(value.text) || (value.attachmentIds?.length ?? 0) > 0, {
     message: "text or attachmentIds is required",
   })
@@ -90,6 +94,7 @@ export function mobileDraftJsonSchemas() {
     MobileThreadReference: mobileThreadReference,
     MobileDraftModelParams: mobileDraftModelParams,
     MobileDraftCreateParams: mobileDraftCreateParams,
+    MobileDraftWorktreeStart: mobileDraftWorktreeStart,
     MobileDraftInstance: instanceOption,
     MobileDraftOptions: mobileDraftOptions,
     MobileDraftModel: modelOption,

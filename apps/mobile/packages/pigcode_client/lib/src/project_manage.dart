@@ -1,3 +1,4 @@
+import '../draft_models.dart';
 import '../host_rpc.dart';
 import '../sidebar_models.dart';
 
@@ -8,6 +9,135 @@ abstract final class MobileProjectMethods {
   static const add = 'mobile.project.add';
   static const rename = 'mobile.project.rename';
   static const remove = 'mobile.project.remove';
+}
+
+abstract final class MobileProjectWorktreeMethods {
+  static const options = 'mobile.project.worktree.options';
+  static const create = 'mobile.project.worktree.create';
+  static const remove = 'mobile.project.worktree.remove';
+}
+
+final class MobileProjectWorktree {
+  const MobileProjectWorktree({
+    required this.id,
+    required this.name,
+    required this.displayPath,
+    required this.external,
+    required this.threadCount,
+  });
+
+  final String id;
+  final String name;
+  final String displayPath;
+  final bool external;
+  final int threadCount;
+
+  factory MobileProjectWorktree.fromJson(Map<String, dynamic> json) =>
+      MobileProjectWorktree(
+        id: _reqString(json['id'], 'id'),
+        name: _reqString(json['name'], 'name'),
+        displayPath: _reqString(json['displayPath'], 'displayPath'),
+        external: _reqBool(json['external'], 'external'),
+        threadCount: _nonNegInt(json['threadCount'], 'threadCount'),
+      );
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'displayPath': displayPath,
+    'external': external,
+    'threadCount': threadCount,
+  };
+}
+
+final class MobileProjectWorktreeOptions {
+  const MobileProjectWorktreeOptions({
+    required this.displayPath,
+    required this.isGitRepo,
+    this.currentBranch,
+    this.defaultBaseRef,
+    required this.baseRefs,
+    required this.worktrees,
+    this.truncated = false,
+  });
+
+  final String displayPath;
+  final bool isGitRepo;
+  final String? currentBranch;
+  final String? defaultBaseRef;
+  final List<String> baseRefs;
+  final List<MobileProjectWorktree> worktrees;
+  final bool truncated;
+
+  factory MobileProjectWorktreeOptions.fromJson(Map<String, dynamic> json) =>
+      MobileProjectWorktreeOptions(
+        displayPath: _reqString(json['displayPath'], 'displayPath'),
+        isGitRepo: _reqBool(json['isGitRepo'], 'isGitRepo'),
+        currentBranch: json['currentBranch'] as String?,
+        defaultBaseRef: json['defaultBaseRef'] as String?,
+        baseRefs: List.unmodifiable((json['baseRefs'] as List).cast<String>()),
+        worktrees: List.unmodifiable(
+          (json['worktrees'] as List).map(
+            (entry) =>
+                MobileProjectWorktree.fromJson(entry as Map<String, dynamic>),
+          ),
+        ),
+        truncated: _reqBool(json['truncated'], 'truncated'),
+      );
+
+  Map<String, Object?> toJson() => {
+    'displayPath': displayPath,
+    'isGitRepo': isGitRepo,
+    'currentBranch': currentBranch,
+    'defaultBaseRef': ?defaultBaseRef,
+    'baseRefs': baseRefs,
+    'worktrees': worktrees.map((item) => item.toJson()).toList(),
+    'truncated': truncated,
+  };
+}
+
+class MobileProjectWorktreesClient {
+  MobileProjectWorktreesClient(this._rpc, {required this.supported});
+
+  final HostRequests _rpc;
+  final bool supported;
+
+  void _requireSupport() {
+    if (!supported) {
+      throw UnsupportedError('Host does not support project worktrees');
+    }
+  }
+
+  Future<MobileProjectWorktreeOptions> options(String projectId) async {
+    _requireSupport();
+    final value = await _rpc.call(MobileProjectWorktreeMethods.options, {
+      'projectId': projectId,
+    });
+    return MobileProjectWorktreeOptions.fromJson(value as Map<String, dynamic>);
+  }
+
+  Future<MobileProjectWorktree> create(
+    String projectId,
+    MobileDraftWorktreeStart start,
+  ) async {
+    _requireSupport();
+    final value = await _rpc.call(MobileProjectWorktreeMethods.create, {
+      'projectId': projectId,
+      ...start.toJson(),
+    });
+    return MobileProjectWorktree.fromJson(value as Map<String, dynamic>);
+  }
+
+  Future<void> remove(String projectId, String worktreeId) async {
+    _requireSupport();
+    final value = await _rpc.call(MobileProjectWorktreeMethods.remove, {
+      'projectId': projectId,
+      'worktreeId': worktreeId,
+    });
+    if (value is! Map<String, dynamic> || value['removed'] != true) {
+      throw const FormatException('Invalid worktree removal result');
+    }
+  }
 }
 
 String _reqString(Object? raw, String field) {

@@ -17,8 +17,12 @@ import 'composer/mention_editing_controller.dart';
 import 'composer/mobile_composer_card.dart';
 import 'composer/model_picker_sheet.dart';
 import 'composer/model_preferences.dart';
+import 'manage/manage_form_widgets.dart';
+import 'manage/manage_utils.dart';
+import 'manage/project_worktrees.dart';
 import 'mobile_glass.dart';
 import 'mobile_sheet.dart';
+import 'multi_computer_summary.dart';
 import 'new_thread_draft_state.dart';
 import 'share/share_receiver.dart';
 import 'workspace_icon.dart';
@@ -34,6 +38,11 @@ class NewThreadDraft extends ConsumerStatefulWidget {
     this.projectId,
     this.fallbackProjectId,
     this.onProjectNameChanged,
+    this.hosts = const [],
+    this.onSelectHost,
+    this.transfer,
+    this.onBindProject,
+    this.onManageWorktrees,
     this.computerKey,
     this.deviceId,
     this.leading,
@@ -47,6 +56,13 @@ class NewThreadDraft extends ConsumerStatefulWidget {
   final String? projectId;
   final String? fallbackProjectId;
   final ValueChanged<String?>? onProjectNameChanged;
+  final List<ComputerSummaryEntry> hosts;
+  final void Function(ComputerSummaryEntry, DraftHostTransfer)? onSelectHost;
+  final DraftHostTransfer? transfer;
+  final Future<MobileManagedProject?> Function(BuildContext, String)?
+  onBindProject;
+  final Future<void> Function(BuildContext, MobileProjectSummary)?
+  onManageWorktrees;
   final List<MobileProjectSummary> projects;
   final List<MobileThreadSummary> threads;
   final bool online;
@@ -60,7 +76,7 @@ class NewThreadDraft extends ConsumerStatefulWidget {
 }
 
 class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
-  late final _entry = DraftEntry(widget.projectId);
+  late final _entry = DraftEntry(widget.projectId, transfer: widget.transfer);
   String? _reportedProjectName;
   final _textController = ComposerTextEditingController();
   final _focusNode = FocusNode();
@@ -237,6 +253,8 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
         NewThreadForm(
           text: form.text,
           projectId: project.id,
+          worktree: form.worktree,
+          worktreeId: form.worktreeId,
           instanceId: instance.instanceId,
           modelId: selectedModel,
           instanceLabel: displayed.instanceLabel,
@@ -257,6 +275,89 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
             : null,
       ),
     );
+  }
+
+  Future<void> _pickHost(String? projectName) async {
+    final selectedKey = _target.computerKey;
+    final key = await pickWorkspaceHost(context, widget.hosts, selectedKey);
+    if (!mounted || key == null || key == selectedKey) return;
+    final host = widget.hosts
+        .where((entry) => entry.profile.computerKey == key)
+        .firstOrNull;
+    final view = ref.read(newThreadDraftProvider(_target)).value;
+    if (host == null ||
+        host.isRevoked ||
+        _submittingAttachments ||
+        view == null ||
+        view.working) {
+      return;
+    }
+    widget.onSelectHost?.call(
+      host,
+      DraftHostTransfer(
+        projectName: projectName,
+        text: view.pending == null ? _textController.text : '',
+        hasAttachments: _attachments.hasItems,
+      ),
+    );
+  }
+
+  Future<void> _pickWorkspace(
+    NewThreadForm form,
+    MobileProjectSummary project,
+    MobileProjectWorktreeOptions? catalog,
+    (MobileConnection, String)? catalogTarget,
+  ) async {
+    const root = ':root';
+    const create = ':new';
+    const manage = ':manage';
+    final selected = await ManageSelectSheet.show<String>(
+      context,
+      title: '选择工作区',
+      selected: form.worktreeId ?? (form.worktree != null ? create : root),
+      options: [
+        ManageSelectOption(
+          value: root,
+          label: '项目文件夹',
+          subtitle: catalog?.displayPath,
+        ),
+        if (catalog?.baseRefs.isNotEmpty == true)
+          const ManageSelectOption(value: create, label: '新建 worktree'),
+        for (final item
+            in catalog?.worktrees ?? const <MobileProjectWorktree>[])
+          ManageSelectOption(
+            value: item.id,
+            label: item.name,
+            subtitle: item.displayPath,
+          ),
+        if (catalog?.isGitRepo == true && widget.onManageWorktrees != null)
+          const ManageSelectOption(value: manage, label: '管理 worktree'),
+      ],
+    );
+    if (!mounted || selected == null) return;
+    if (selected == manage) {
+      await widget.onManageWorktrees?.call(context, project);
+      if (mounted && catalogTarget != null) {
+        ref.invalidate(projectWorktreeOptionsProvider(catalogTarget));
+      }
+      return;
+    }
+    final start = selected == create && catalog != null
+        ? await showWorktreeStart(context, catalog, initial: form.worktree)
+        : null;
+    if (!mounted || (selected == create && start == null)) return;
+    await _applyDraftEdit((current) {
+      if (current.projectId != null && current.projectId != project.id) {
+        return current;
+      }
+      return current.copyWith(
+        projectId: project.id,
+        clearPreferredProject: true,
+        resetWorkspace: true,
+        worktree: start,
+        worktreeId: selected == root || selected == create ? null : selected,
+      );
+    });
   }
 
   void _syncTextFromForm(String nextText) {
@@ -446,8 +547,19 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
     final currentProject = projects
         .where((item) => item.id == widget.fallbackProjectId)
         .firstOrNull;
+    final preferredProjectName = form.preferredProjectName;
+    final matches = preferredProjectName == null
+        ? const <MobileProjectSummary>[]
+        : projects
+              .where(
+                (item) => sameLogicalProject(item.name, preferredProjectName),
+              )
+              .toList();
     final selectedProject =
-        form.projectId ?? currentProject?.id ?? projects.firstOrNull?.id;
+        form.projectId ??
+        (preferredProjectName != null
+            ? (matches.length == 1 ? matches.single.id : null)
+            : currentProject?.id ?? projects.firstOrNull?.id);
     final project = projects
         .where((item) => item.id == selectedProject)
         .firstOrNull;
@@ -458,6 +570,31 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
             : online
             ? '所选项目不可用'
             : '已选项目');
+    final workspaceTarget =
+        online &&
+            link != null &&
+            project != null &&
+            connectionSupportsProjectWorktrees(link)
+        ? (link, project.id)
+        : null;
+    final workspaceKey = workspaceTarget == null
+        ? null
+        : projectWorktreeOptionsProvider(workspaceTarget);
+    final workspaceCatalog = workspaceKey == null
+        ? null
+        : ref.watch(workspaceKey);
+    final workspace = workspaceCatalog?.value;
+    final hasWorkspaceSelection =
+        form.worktree != null || form.worktreeId != null;
+    final selectedWorktree = workspace?.worktrees
+        .where((item) => item.id == form.worktreeId)
+        .firstOrNull;
+    final validWorkspace =
+        !hasWorkspaceSelection ||
+        (workspace?.isGitRepo == true &&
+            (form.worktreeId == null ||
+                selectedWorktree != null ||
+                workspace!.truncated));
     if (projectName != _reportedProjectName) {
       _reportedProjectName = projectName;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -491,6 +628,7 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
     final persistedPlanMode = planModeUnsupported ? false : form.planMode;
     final displayed = form.copyWith(
       projectId: selectedProject,
+      clearPreferredProject: project != null,
       instanceId: selectedInstance,
       modelId: selectedModel,
       permissionMode: permission,
@@ -500,6 +638,7 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
     );
     final defaultsLoaded =
         form.projectId != displayed.projectId ||
+        form.preferredProjectName != displayed.preferredProjectName ||
         form.instanceId != displayed.instanceId ||
         form.modelId != displayed.modelId ||
         form.permissionMode != displayed.permissionMode ||
@@ -534,6 +673,7 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
         instance != null &&
         validModel &&
         validPermission &&
+        validWorkspace &&
         form.text.length <= mobileCommandTextLimit;
 
     final preferences = supportsControls
@@ -582,10 +722,58 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
       label: projectName ?? '选择项目',
       tooltip: '草稿项目',
       onTap: !view.working && projects.isNotEmpty
-          ? () => pick('选择项目', [
-              for (final item in projects) (item.id, item.name),
-            ], (current, id) => current.copyWith(projectId: id))
+          ? () => pick(
+              '选择项目',
+              [for (final item in projects) (item.id, item.name)],
+              (current, id) => current.copyWith(
+                projectId: id,
+                clearPreferredProject: true,
+                resetWorkspace: current.projectId != id,
+              ),
+            )
           : null,
+    );
+    final host = widget.hosts
+        .where((entry) => entry.profile.computerKey == target.computerKey)
+        .firstOrNull;
+    final header = Wrap(
+      children: [
+        if (host != null)
+          MobileComposerChip(
+            icon: WorkspaceGlyph.laptop,
+            variant: MobileComposerChipVariant.header,
+            label: host.profile.name,
+            tooltip: '运行主机',
+            onTap:
+                widget.onSelectHost != null &&
+                    !view.working &&
+                    !_submittingAttachments
+                ? () => unawaited(
+                    _pickHost(project?.name ?? preferredProjectName),
+                  )
+                : null,
+          ),
+        projectPicker,
+        if (project != null &&
+            (workspace?.isGitRepo == true || hasWorkspaceSelection))
+          MobileComposerChip(
+            icon: WorkspaceGlyph.folderOpen,
+            variant: MobileComposerChipVariant.header,
+            label:
+                selectedWorktree?.name ??
+                (form.worktree != null
+                    ? '新建 worktree'
+                    : form.worktreeId != null
+                    ? '已有 worktree'
+                    : workspace?.currentBranch ?? '项目文件夹'),
+            tooltip: '会话工作区',
+            onTap: view.working
+                ? null
+                : () => unawaited(
+                    _pickWorkspace(form, project, workspace, workspaceTarget),
+                  ),
+          ),
+      ],
     );
 
     final isLoadingCatalog =
@@ -685,6 +873,50 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
     }
 
     final banners = <Widget>[
+      if (online && preferredProjectName != null && project == null)
+        ComposerStatusBanner(
+          title: matches.isEmpty
+              ? '此主机还未绑定「$preferredProjectName」。'
+              : '此主机有多个同名项目，请选择目录。',
+          actions: [
+            if (matches.isEmpty && widget.onBindProject != null)
+              ComposerBannerAction(
+                label: '设置目录',
+                onPressed: view.working
+                    ? null
+                    : () async {
+                        final added = await widget.onBindProject?.call(
+                          context,
+                          preferredProjectName,
+                        );
+                        if (mounted && added != null) {
+                          await _applyDraftEdit(
+                            (current) => current.copyWith(
+                              projectId: added.id,
+                              clearPreferredProject: true,
+                              resetWorkspace: true,
+                            ),
+                          );
+                        }
+                      },
+              ),
+          ],
+        ),
+      if (online && workspaceCatalog?.hasError == true && workspaceKey != null)
+        ComposerStatusBanner(
+          title: '暂时无法读取项目工作区。',
+          actions: [
+            ComposerBannerAction(
+              label: '重试',
+              onPressed: () => ref.invalidate(workspaceKey),
+            ),
+          ],
+        ),
+      if (online &&
+          !validWorkspace &&
+          workspaceCatalog?.isLoading != true &&
+          workspaceCatalog?.hasError != true)
+        const _DraftNotice('所选工作区已不可用，请重新选择。'),
       if (online &&
           (view.selectionUnavailable ||
               options?.hasError == true ||
@@ -796,7 +1028,7 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
             builder: (context, leading) => _DraftComposer(
               controller: _textController,
               focusNode: _focusNode,
-              header: projectPicker,
+              header: header,
               banners: banners,
               attachments: showAttachmentStrip
                   ? ComposerAttachmentStrip(

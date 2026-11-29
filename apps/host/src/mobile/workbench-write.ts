@@ -57,10 +57,14 @@ export class MobileWorkbenchWrite {
     ctx: Context,
     deviceKey: string,
     requirePairedDevice: () => void,
-    options: MobileWorkbenchWriteOptions = {},
+    options: MobileWorkbenchWriteOptions & { supportsProjectWorktrees?: boolean } = {},
   ) {
     this.files = new MobileWorkbenchFileWriter(ctx, deviceKey, requirePairedDevice, options)
-    this.git = new MobileWorkbenchGitWriter(ctx, requirePairedDevice)
+    this.git = new MobileWorkbenchGitWriter(
+      ctx,
+      requirePairedDevice,
+      options.supportsProjectWorktrees,
+    )
     this.pr = new MobileWorkbenchPrWriter(ctx, requirePairedDevice)
   }
 
@@ -88,6 +92,8 @@ export class MobileWorkbenchWrite {
         return this.git.worktreeCreate(mobileParams(mobileWorktreeCreateParams, request.params))
       case methods.worktreeSwitch:
         return this.git.worktreeSwitch(mobileParams(mobileWorktreeSwitchParams, request.params))
+      case methods.worktreeUseProjectDirectory:
+        return this.git.useProjectDirectory(mobileParams(mobileWorktreeListParams, request.params))
       case methods.worktreeRemove:
         return this.git.worktreeRemove(mobileParams(mobileWorktreeRemoveParams, request.params))
       case methods.checkpointList:

@@ -117,6 +117,7 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
   bool _activeDraftOpen = false;
   ShareNavigationRequest? _openShareTarget;
   OpenThreadRequest? _openThreadRequest;
+  DraftHostTransfer? _openDraftTransfer;
   int _openThreadSeq = 0;
   LiveShareInjection? _liveShare;
   bool _shareSheetOpen = false;
@@ -633,6 +634,7 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
     MobileReminder? reminder,
     ShareNavigationRequest? shareTarget,
     OpenThreadRequest? openThreadRequest,
+    DraftHostTransfer? openDraftTransfer,
     bool openWorkspace = true,
     bool keepMenuOpen = false,
   }) {
@@ -668,12 +670,15 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
       _openReminder = reminder;
       _openShareTarget = shareTarget;
       _openThreadRequest = openThreadRequest;
+      _openDraftTransfer = openDraftTransfer;
       _liveShare = null;
       _activeSidebar = _cachedSidebars[computer.computerKey];
-      _activeThreadId = shareTarget?.openDraft == true
+      _activeThreadId =
+          shareTarget?.openDraft == true || openDraftTransfer != null
           ? null
           : (openThreadRequest?.threadId ?? shareTarget?.threadId);
-      _activeDraftOpen = shareTarget?.openDraft ?? false;
+      _activeDraftOpen =
+          shareTarget?.openDraft == true || openDraftTransfer != null;
       _computerId = null;
       _visibleThreadId = null;
       _workspaceOpen = openWorkspace;
@@ -1047,6 +1052,7 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
           openReminder: _openReminder,
           openShareTarget: _openShareTarget,
           openThreadRequest: _openThreadRequest,
+          openDraftTransfer: _openDraftTransfer,
           liveShare: _liveShare,
           presented: _workspaceOpen,
           initialMenuOpen: _initialMenuOpenComputerKey == _selected,
@@ -1057,6 +1063,23 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
             if (_selected != target.computerKey) {
               _select(target, keepMenuOpen: true);
             }
+          },
+          onSelectDraftHost: (target, transfer) {
+            if (_selected != target.computerKey) {
+              _select(target, openDraftTransfer: transfer);
+            }
+          },
+          connectWorktreeHost: (target) async {
+            final saved = ref
+                .read(computersProvider)
+                .value
+                ?.where((entry) => entry.computerKey == target.computerKey)
+                .firstOrNull;
+            if (saved == null) throw const ConnectionFailure('closed');
+            return MobileConnection.resume(
+              saved,
+              ref.read(computersProvider.notifier).identity,
+            );
           },
           onScanPair: () {
             _showWorkspace(false);
