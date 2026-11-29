@@ -88,7 +88,11 @@ Future<void> retainLocalDraft(
           // A command awaiting its receipt is separate from its editable draft.
           await mobileSecureStorage.write(
             key: evicted,
-            value: jsonEncode({'pending': pending}),
+            value: jsonEncode({
+              'pending': pending,
+              if (data['pendingHostId'] != null)
+                'pendingHostId': data['pendingHostId'],
+            }),
           );
           if (evictedComputer != null) {
             await _deleteDraftAttachmentFiles(

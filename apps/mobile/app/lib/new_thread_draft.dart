@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -17,14 +18,20 @@ import 'composer/mention_editing_controller.dart';
 import 'composer/mobile_composer_card.dart';
 import 'composer/model_picker_sheet.dart';
 import 'composer/model_preferences.dart';
+import 'host_scoped_id.dart';
+import 'logical_projects.dart';
 import 'manage/manage_form_widgets.dart';
 import 'manage/manage_utils.dart';
 import 'manage/project_worktrees.dart';
 import 'mobile_glass.dart';
 import 'mobile_sheet.dart';
 import 'multi_computer_summary.dart';
+import 'multi_host_workspace.dart';
 import 'new_thread_draft_state.dart';
 import 'share/share_receiver.dart';
+import 'sidebar_host_widgets.dart';
+import 'theme_colors.dart';
+import 'timeline/timeline_tokens.dart';
 import 'workspace_icon.dart';
 
 class NewThreadDraft extends ConsumerStatefulWidget {
@@ -34,6 +41,11 @@ class NewThreadDraft extends ConsumerStatefulWidget {
     required this.projects,
     required this.online,
     required this.onAccepted,
+    this.onAcceptedScoped,
+    this.onCreatedScoped,
+    this.multiHost,
+    this.initialHostId,
+    this.fallbackHostId,
     this.threads = const [],
     this.projectId,
     this.fallbackProjectId,
@@ -42,7 +54,9 @@ class NewThreadDraft extends ConsumerStatefulWidget {
     this.onSelectHost,
     this.transfer,
     this.onBindProject,
+    this.onBindProjectOnHost,
     this.onManageWorktrees,
+    this.onManageWorktreesOnHost,
     this.computerKey,
     this.deviceId,
     this.leading,
@@ -51,6 +65,9 @@ class NewThreadDraft extends ConsumerStatefulWidget {
   });
 
   final MobileConnection? connection;
+  final MultiHostWorkspaceData? multiHost;
+  final String? initialHostId;
+  final String? fallbackHostId;
   final String? computerKey;
   final String? deviceId;
   final String? projectId;
@@ -61,12 +78,27 @@ class NewThreadDraft extends ConsumerStatefulWidget {
   final DraftHostTransfer? transfer;
   final Future<MobileManagedProject?> Function(BuildContext, String)?
   onBindProject;
+  final Future<MobileManagedProject?> Function(
+    BuildContext,
+    String hostId,
+    String projectName,
+  )?
+  onBindProjectOnHost;
   final Future<void> Function(BuildContext, MobileProjectSummary)?
   onManageWorktrees;
+  final Future<void> Function(
+    BuildContext,
+    String hostId,
+    MobileProjectSummary project,
+  )?
+  onManageWorktreesOnHost;
   final List<MobileProjectSummary> projects;
   final List<MobileThreadSummary> threads;
   final bool online;
   final ValueChanged<MobileDraftReceipt> onAccepted;
+  final void Function(HostScopedId threadRef, MobileDraftReceipt receipt)?
+  onAcceptedScoped;
+  final ValueChanged<HostScopedId>? onCreatedScoped;
   final Widget? leading;
   final bool? supportsAttachments;
   final LiveShareInjection? liveShare;
@@ -76,7 +108,15 @@ class NewThreadDraft extends ConsumerStatefulWidget {
 }
 
 class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
-  late final _entry = DraftEntry(widget.projectId, transfer: widget.transfer);
+  late final _entry = DraftEntry(
+    widget.projectId,
+    transfer: widget.transfer,
+    hostId: widget.initialHostId,
+    defaultHostId: widget.multiHost?.catalog.defaultTargetHostId,
+    hosts: widget.multiHost?.catalog.hosts ?? const [],
+  );
+  final Map<String, HostScopedConnection> _scopedConnections = {};
+  MobileConnection? _scopedConnectionOwner;
   String? _reportedProjectName;
   final _textController = ComposerTextEditingController();
   final _focusNode = FocusNode();
@@ -84,11 +124,12 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
   bool _initialAttachmentsSynced = false;
   bool _initialAttachmentsRestored = false;
   bool _submittingAttachments = false;
-  bool _rememberedAttachmentsSupport = false;
+  final Map<String, bool> _rememberedAttachmentsSupportByHost = {};
   String? _handledLiveShareId;
   String? _attachmentNotice;
   late ComposerAttachmentsController _attachments;
   late String _attachmentsComputerKey;
+  late String _attachmentsHostId;
   final _selectionNotifier = ValueNotifier<ComposerSelectionSnapshot>(
     const ComposerSelectionSnapshot(),
   );
@@ -102,29 +143,89 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
     entry: _entry,
   );
 
-  bool get _supportsAttachments =>
-      widget.supportsAttachments ??
-      (_rememberedAttachmentsSupport ||
-          connectionSupportsAttachments(widget.connection));
+  MobileConnection? _resolveHostConnection(
+    MobileConnection? connection,
+    String hostId,
+    MobileHostDescriptor? host,
+  ) {
+    if (connection == null) return null;
+    if (hostId == localHostId) return connection;
+    if (!identical(_scopedConnectionOwner, connection)) {
+      _scopedConnections.clear();
+      _scopedConnectionOwner = connection;
+    }
+    final existing = _scopedConnections[hostId];
+    if (existing != null && !existing.scope.isDisposed) {
+      return existing;
+    }
+    final scope = hostScopeFor(connection, hostId);
+    if (scope == null) return null;
+    final wrapped = HostScopedConnection(
+      parent: connection,
+      scope: scope,
+      host: host,
+    );
+    _scopedConnections[hostId] = wrapped;
+    return wrapped;
+  }
+
+  bool _isHostOnline(String hostId) {
+    if (!widget.online) return false;
+    final multiHost = widget.multiHost;
+    if (multiHost == null) return hostId == localHostId;
+    final host = multiHost.hostOf(hostId);
+    if (host == null) return hostId == localHostId;
+    return host.isInteractive;
+  }
+
+  bool _supportsAttachmentsFor(String hostId, MobileConnection? link) {
+    if (widget.supportsAttachments case final explicit?) return explicit;
+    if (link != null) {
+      final supported = connectionSupportsAttachments(link);
+      _rememberedAttachmentsSupportByHost[hostId] = supported;
+      return supported;
+    }
+    return _rememberedAttachmentsSupportByHost[hostId] ?? false;
+  }
 
   @override
   void initState() {
     super.initState();
-    _rememberedAttachmentsSupport = connectionSupportsAttachments(
-      widget.connection,
+    _attachmentsHostId = resolveInitialDraftHostId(
+      hosts: widget.multiHost?.catalog.hosts ?? const [],
+      initialHostId: widget.initialHostId,
+      defaultTargetHostId: widget.multiHost?.catalog.defaultTargetHostId,
     );
+    final initialOnline = _isHostOnline(_attachmentsHostId);
+    final initialConn = initialOnline
+        ? _resolveHostConnection(
+            widget.connection,
+            _attachmentsHostId,
+            widget.multiHost?.hostOf(_attachmentsHostId),
+          )
+        : null;
+    if (initialConn != null) {
+      _rememberedAttachmentsSupportByHost[_attachmentsHostId] =
+          connectionSupportsAttachments(initialConn);
+    }
     _attachmentsComputerKey = _target.computerKey;
-    _attachments = _createAttachmentsController(_attachmentsComputerKey);
+    _attachments = _createAttachmentsController(
+      _attachmentsComputerKey,
+      connection: initialConn,
+      online: initialOnline,
+    );
   }
 
   ComposerAttachmentsController _createAttachmentsController(
-    String computerKey,
-  ) => ComposerAttachmentsController(
+    String computerKey, {
+    required MobileConnection? connection,
+    required bool online,
+  }) => ComposerAttachmentsController(
     computerKey: computerKey,
     cache: ref.read(attachmentCacheProvider),
     compressor: ref.read(imageCompressorProvider),
-    connection: widget.connection,
-    online: widget.online,
+    connection: connection,
+    online: online,
     onDraftChanged: (records) {
       unawaited(
         _applyDraftEdit((current) => current.copyWith(attachments: records)),
@@ -135,8 +236,21 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
   @override
   void didUpdateWidget(covariant NewThreadDraft oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (connectionSupportsAttachments(widget.connection)) {
-      _rememberedAttachmentsSupport = true;
+    if (!identical(oldWidget.connection, widget.connection)) {
+      _scopedConnections.clear();
+      _scopedConnectionOwner = widget.connection;
+    }
+    final activeOnline = _isHostOnline(_attachmentsHostId);
+    final activeConn = activeOnline
+        ? _resolveHostConnection(
+            widget.connection,
+            _attachmentsHostId,
+            widget.multiHost?.hostOf(_attachmentsHostId),
+          )
+        : null;
+    if (activeConn != null) {
+      _rememberedAttachmentsSupportByHost[_attachmentsHostId] =
+          connectionSupportsAttachments(activeConn);
     }
     final nextKey = _target.computerKey;
     if (nextKey != _attachmentsComputerKey) {
@@ -144,9 +258,13 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
       _attachmentsComputerKey = nextKey;
       _initialAttachmentsSynced = false;
       _initialAttachmentsRestored = false;
-      _attachments = _createAttachmentsController(nextKey);
+      _attachments = _createAttachmentsController(
+        nextKey,
+        connection: activeConn,
+        online: activeOnline,
+      );
     }
-    _attachments.updateConnection(widget.connection, online: widget.online);
+    _attachments.updateConnection(activeConn, online: activeOnline);
     _maybeApplyLiveShare();
   }
 
@@ -166,6 +284,7 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
 
   @override
   void dispose() {
+    _scopedConnections.clear();
     _attachments.dispose();
     _textController.dispose();
     _focusNode.dispose();
@@ -251,6 +370,7 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
     unawaited(
       actions.submit(
         NewThreadForm(
+          hostId: form.hostId,
           text: form.text,
           projectId: project.id,
           worktree: form.worktree,
@@ -302,6 +422,55 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
     );
   }
 
+  void _syncHostSwitch(String targetHostId) {
+    if (_attachmentsHostId == targetHostId) return;
+    _textController.clearThreadReferences();
+    final nextOnline = _isHostOnline(targetHostId);
+    final nextConn = nextOnline
+        ? _resolveHostConnection(
+            widget.connection,
+            targetHostId,
+            widget.multiHost?.hostOf(targetHostId),
+          )
+        : null;
+    setState(() {
+      _attachmentsHostId = targetHostId;
+      if (nextConn != null) {
+        _rememberedAttachmentsSupportByHost[targetHostId] =
+            connectionSupportsAttachments(nextConn);
+      }
+    });
+    _attachments.resetRemoteRefsForHostSwitch(nextConn, online: nextOnline);
+  }
+
+  Future<void> _pickProxyHost(
+    NewThreadDraftController actions,
+    NewThreadForm form,
+  ) async {
+    final hosts = widget.multiHost?.catalog.hosts ?? const [];
+    final currentHostMissing =
+        widget.multiHost != null &&
+        widget.multiHost!.hostOf(form.hostId) == null &&
+        form.hostId != localHostId;
+    if (hosts.isEmpty || (hosts.length <= 1 && !currentHostMissing)) return;
+    final selectedHostId = await _showDraftHostPickerSheet(
+      context,
+      hosts: hosts,
+      selectedHostId: form.hostId,
+    );
+    if (!mounted ||
+        selectedHostId == null ||
+        selectedHostId == form.hostId ||
+        _submittingAttachments) {
+      return;
+    }
+    final nextHost = widget.multiHost?.hostOf(selectedHostId);
+    if (nextHost == null || !nextHost.isInteractive) return;
+    final switched = await actions.selectHost(selectedHostId);
+    if (!mounted || !switched) return;
+    _syncHostSwitch(selectedHostId);
+  }
+
   Future<void> _pickWorkspace(
     NewThreadForm form,
     MobileProjectSummary project,
@@ -311,6 +480,9 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
     const root = ':root';
     const create = ':new';
     const manage = ':manage';
+    final canManageWorktrees =
+        widget.onManageWorktreesOnHost != null ||
+        (form.hostId == localHostId && widget.onManageWorktrees != null);
     final selected = await ManageSelectSheet.show<String>(
       context,
       title: '选择工作区',
@@ -330,13 +502,17 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
             label: item.name,
             subtitle: item.displayPath,
           ),
-        if (catalog?.isGitRepo == true && widget.onManageWorktrees != null)
+        if (catalog?.isGitRepo == true && canManageWorktrees)
           const ManageSelectOption(value: manage, label: '管理 worktree'),
       ],
     );
     if (!mounted || selected == null) return;
     if (selected == manage) {
-      await widget.onManageWorktrees?.call(context, project);
+      if (widget.onManageWorktreesOnHost case final manageOnHost?) {
+        await manageOnHost(context, form.hostId, project);
+      } else {
+        await widget.onManageWorktrees?.call(context, project);
+      }
       if (mounted && catalogTarget != null) {
         ref.invalidate(projectWorktreeOptionsProvider(catalogTarget));
       }
@@ -480,10 +656,6 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
   @override
   Widget build(BuildContext context) {
     final target = _target;
-    final link = widget.connection;
-    final online = widget.online;
-    final projects = widget.projects;
-    final supportsControls = online && connectionSupportsComposerControls(link);
     final provider = newThreadDraftProvider(target);
     final draft = ref.watch(provider);
     ref.listen(provider, (previous, next) {
@@ -495,9 +667,20 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
       final receipt = nextState?.receipt;
       if (receipt != null &&
           receipt.commandId != previous?.value?.receipt?.commandId) {
+        final createdRef =
+            nextState?.receiptThreadRef ??
+            HostScopedId(
+              nextState?.form.hostId ?? localHostId,
+              receipt.threadId,
+            );
         _textController.clearThreadReferences();
         unawaited(_attachments.clear(deleteDraftFiles: true));
-        widget.onAccepted(receipt);
+        if (widget.onAcceptedScoped case final acceptScoped?) {
+          acceptScoped(createdRef, receipt);
+        } else {
+          widget.onAccepted(receipt);
+        }
+        widget.onCreatedScoped?.call(createdRef);
       }
     });
     final view = draft.value;
@@ -511,10 +694,11 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
             : const CircularProgressIndicator.adaptive(),
       );
     }
+    final form = view.form;
     if (!_initialTextSynced) {
       _initialTextSynced = true;
-      if (_textController.text != view.form.text) {
-        final targetText = view.form.text;
+      if (_textController.text != form.text) {
+        final targetText = form.text;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _syncTextFromForm(targetText);
         });
@@ -522,9 +706,28 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
     }
     if (!_initialAttachmentsSynced) {
       _initialAttachmentsSynced = true;
-      final savedAttachments = view.form.attachments;
+      final savedAttachments = form.attachments;
+      final initialHostId = form.hostId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
+        if (_attachmentsHostId != initialHostId) {
+          final targetOnline = _isHostOnline(initialHostId);
+          final targetConn = targetOnline
+              ? _resolveHostConnection(
+                  widget.connection,
+                  initialHostId,
+                  widget.multiHost?.hostOf(initialHostId),
+                )
+              : null;
+          setState(() {
+            _attachmentsHostId = initialHostId;
+            if (targetConn != null) {
+              _rememberedAttachmentsSupportByHost[initialHostId] =
+                  connectionSupportsAttachments(targetConn);
+            }
+          });
+          _attachments.updateConnection(targetConn, online: targetOnline);
+        }
         if (savedAttachments.isNotEmpty) {
           unawaited(
             _attachments.restoreFromDraft(savedAttachments).whenComplete(() {
@@ -538,15 +741,64 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
           _maybeApplyLiveShare();
         }
       });
+    } else if (_attachmentsHostId != form.hostId) {
+      final targetHostId = form.hostId;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _syncHostSwitch(targetHostId);
+      });
     }
+
+    final proxyHosts =
+        widget.multiHost?.catalog.hosts ?? const <MobileHostDescriptor>[];
+    final isMultiHost = proxyHosts.length > 1;
+    final exactProxyHost = widget.multiHost?.hostOf(form.hostId);
+    final selectedProxyHostMissing =
+        widget.multiHost != null &&
+        exactProxyHost == null &&
+        form.hostId != localHostId;
+    final selectedProxyHost = selectedProxyHostMissing
+        ? null
+        : (exactProxyHost ?? (isMultiHost ? proxyHosts.first : null));
+    final showProxyHostSelector =
+        (isMultiHost && selectedProxyHost != null) ||
+        (selectedProxyHostMissing && proxyHosts.isNotEmpty);
+    final proxyHostInteractive = selectedProxyHostMissing
+        ? false
+        : (selectedProxyHost == null || selectedProxyHost.isInteractive);
+    final online = widget.online && proxyHostInteractive;
+    final link = online
+        ? _resolveHostConnection(
+            widget.connection,
+            form.hostId,
+            selectedProxyHost,
+          )
+        : null;
+    final projects = widget.multiHost != null
+        ? (widget.multiHost!.entryOf(form.hostId)?.snapshot?.projects ??
+              (form.hostId == localHostId
+                  ? widget.projects
+                  : const <MobileProjectSummary>[]))
+        : widget.projects;
+    final threads = widget.multiHost != null
+        ? (widget.multiHost!.entryOf(form.hostId)?.snapshot?.threads ??
+              (form.hostId == localHostId
+                  ? widget.threads
+                  : const <MobileThreadSummary>[]))
+        : widget.threads;
+    final supportsControls = online && connectionSupportsComposerControls(link);
+    final supportsAttachments = _supportsAttachmentsFor(form.hostId, link);
 
     final actions = ref.read(provider.notifier);
     final optionsKey = link == null ? null : composerDraftOptionsProvider(link);
     final options = online && optionsKey != null ? ref.watch(optionsKey) : null;
-    final form = view.form;
-    final currentProject = projects
-        .where((item) => item.id == widget.fallbackProjectId)
-        .firstOrNull;
+    final fallbackMatchesHost =
+        widget.fallbackHostId == null || widget.fallbackHostId == form.hostId;
+    final currentProject = fallbackMatchesHost
+        ? projects
+              .where((item) => item.id == widget.fallbackProjectId)
+              .firstOrNull
+        : null;
     final preferredProjectName = form.preferredProjectName;
     final matches = preferredProjectName == null
         ? const <MobileProjectSummary>[]
@@ -738,7 +990,17 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
         .firstOrNull;
     final header = Wrap(
       children: [
-        if (host != null)
+        if (showProxyHostSelector)
+          _DraftHostSelectorChip(
+            key: const ValueKey('draft-host-selector'),
+            host: selectedProxyHost,
+            online: widget.online,
+            onTap:
+                !view.working && !_submittingAttachments && view.pending == null
+                ? () => unawaited(_pickProxyHost(actions, form))
+                : null,
+          )
+        else if (host != null)
           MobileComposerChip(
             icon: WorkspaceGlyph.laptop,
             variant: MobileComposerChipVariant.header,
@@ -872,23 +1134,66 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
       );
     }
 
+    final canBindProject =
+        widget.onBindProjectOnHost != null ||
+        (form.hostId == localHostId && widget.onBindProject != null);
+    final pendingHostOnline = _isHostOnline(view.pendingHostId ?? form.hostId);
+    final selectedHostNeedsUpdate =
+        !selectedProxyHostMissing &&
+        selectedProxyHost != null &&
+        (selectedProxyHost.status == MobileHostStatus.incompatible ||
+            (selectedProxyHost.status.isOnline &&
+                !selectedProxyHost.proxySupported));
+    final canSwitchFromUnavailableHost =
+        !view.working &&
+        !_submittingAttachments &&
+        view.pending == null &&
+        proxyHosts.any((item) => item.isInteractive);
     final banners = <Widget>[
+      if (widget.online &&
+          (selectedProxyHostMissing ||
+              (selectedProxyHost != null && !selectedProxyHost.isInteractive)))
+        ComposerStatusBanner(
+          key: selectedHostNeedsUpdate
+              ? const ValueKey('draft-host-update-notice')
+              : const ValueKey('draft-host-offline-notice'),
+          tone: ComposerStatusTone.attention,
+          title: selectedProxyHostMissing || selectedProxyHost == null
+              ? '所选主机当前不可用，无法发送，请切换其他主机。'
+              : selectedHostNeedsUpdate
+              ? '主机「${selectedProxyHost.name}」需更新 Pigcode 后才能新建会话，请切换其他主机。'
+              : '主机「${selectedProxyHost.name}」当前离线，无法发送，请切换其他主机或等待恢复。',
+          actions: [
+            if (selectedProxyHostMissing && canSwitchFromUnavailableHost)
+              ComposerBannerAction(
+                label: '切换主机',
+                emphasized: true,
+                onPressed: () => unawaited(_pickProxyHost(actions, form)),
+              ),
+          ],
+        ),
       if (online && preferredProjectName != null && project == null)
         ComposerStatusBanner(
           title: matches.isEmpty
               ? '此主机还未绑定「$preferredProjectName」。'
               : '此主机有多个同名项目，请选择目录。',
           actions: [
-            if (matches.isEmpty && widget.onBindProject != null)
+            if (matches.isEmpty && canBindProject)
               ComposerBannerAction(
                 label: '设置目录',
                 onPressed: view.working
                     ? null
                     : () async {
-                        final added = await widget.onBindProject?.call(
-                          context,
-                          preferredProjectName,
-                        );
+                        final added = widget.onBindProjectOnHost != null
+                            ? await widget.onBindProjectOnHost!(
+                                context,
+                                form.hostId,
+                                preferredProjectName,
+                              )
+                            : await widget.onBindProject?.call(
+                                context,
+                                preferredProjectName,
+                              );
                         if (mounted && added != null) {
                           await _applyDraftEdit(
                             (current) => current.copyWith(
@@ -947,12 +1252,14 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
               : [
                   ComposerBannerAction(
                     label: '查回执',
-                    onPressed: online ? () => actions.check() : null,
+                    onPressed: pendingHostOnline ? () => actions.check() : null,
                   ),
                   ComposerBannerAction(
                     label: '用原编号重试',
                     emphasized: true,
-                    onPressed: online ? () => actions.check(retry: true) : null,
+                    onPressed: pendingHostOnline
+                        ? () => actions.check(retry: true)
+                        : null,
                   ),
                 ],
         ),
@@ -980,7 +1287,7 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
             threadId: null,
             instanceId: selectedInstance,
             projects: projects,
-            threads: widget.threads,
+            threads: threads,
             supportsPlanMode:
                 supportsControls &&
                 (instance?.supportsPlanMode == true || effectivePlanMode),
@@ -1017,12 +1324,12 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
             onTextChanged: (text) =>
                 actions.edit(displayed.copyWith(text: text)),
             externalLeading: widget.leading,
-            supportsAttachments: _supportsAttachments,
+            supportsAttachments: supportsAttachments,
             attachmentCount: _attachments.count,
-            onPickPhotos: _supportsAttachments
+            onPickPhotos: supportsAttachments
                 ? () => unawaited(_pickPhotos())
                 : null,
-            onTakePhoto: _supportsAttachments
+            onTakePhoto: supportsAttachments
                 ? () => unawaited(_takePhoto())
                 : null,
             builder: (context, leading) => _DraftComposer(
@@ -1105,6 +1412,260 @@ class _NewThreadDraftState extends ConsumerState<NewThreadDraft> {
           ),
         );
       },
+    );
+  }
+}
+
+Future<String?> _showDraftHostPickerSheet(
+  BuildContext context, {
+  required List<MobileHostDescriptor> hosts,
+  required String selectedHostId,
+}) {
+  final brightness = Theme.of(context).brightness;
+  final colors = brightness == Brightness.dark ? pigcodeDark : pigcodeLight;
+
+  return showMobileSheet<String>(
+    context,
+    title: '选择目标主机',
+    content: (sheet) => SliverList.separated(
+      itemCount: hosts.length,
+      separatorBuilder: (_, _) => Divider(height: 1, color: colors.divider),
+      itemBuilder: (context, index) {
+        final host = hosts[index];
+        final interactive = host.isInteractive;
+        final isSelected = host.id == selectedHostId;
+        final dotColor = hostBadgeDisplayColor(host.badgeColor, brightness);
+        final statusLabel = hostStatusLabel(host);
+        final (pillBg, pillFg) = _draftHostStatusColors(host, brightness);
+
+        return Semantics(
+          button: true,
+          enabled: interactive,
+          selected: isSelected,
+          child: Opacity(
+            opacity: interactive ? 1.0 : 0.48,
+            child: InkWell(
+              key: ValueKey('draft-host-option-${host.id}'),
+              borderRadius: BorderRadius.circular(12),
+              onTap: interactive ? () => Navigator.pop(sheet, host.id) : null,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 54),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    children: [
+                      SizedBox.square(
+                        dimension: 8,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: interactive
+                                ? dotColor
+                                : dotColor.withValues(alpha: 0.4),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              host.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TimelineType.contentStyle(
+                                colors.foreground,
+                                weight: isSelected
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              hostKindLabel(host.kind),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TimelineType.smallStyle(colors.muted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: pillBg,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          child: Text(
+                            statusLabel,
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: pillFg,
+                                  height: 1.3,
+                                  leadingDistribution:
+                                      TextLeadingDistribution.even,
+                                  locale: const Locale('zh', 'CN'),
+                                ),
+                          ),
+                        ),
+                      ),
+                      if (isSelected) ...[
+                        const SizedBox(width: 8),
+                        Icon(
+                          Icons.check_rounded,
+                          size: 18,
+                          color: colors.foreground,
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    ),
+  );
+}
+
+(Color, Color) _draftHostStatusColors(
+  MobileHostDescriptor host,
+  Brightness brightness,
+) {
+  final colors = brightness == Brightness.dark ? pigcodeDark : pigcodeLight;
+  if (host.isInteractive) {
+    return (colors.readyMark.withValues(alpha: 0.14), colors.online);
+  }
+  if (host.status == MobileHostStatus.incompatible ||
+      (host.status.isOnline && !host.proxySupported)) {
+    return (colors.attentionTint, colors.attention);
+  }
+  if (host.status == MobileHostStatus.authFailed ||
+      host.status == MobileHostStatus.revoked) {
+    return (colors.errorTint, colors.error);
+  }
+  if (host.status == MobileHostStatus.connecting) {
+    return (colors.running.withValues(alpha: 0.12), colors.running);
+  }
+  return (colors.field, colors.muted);
+}
+
+class _DraftHostSelectorChip extends StatelessWidget {
+  const _DraftHostSelectorChip({
+    super.key,
+    required this.host,
+    required this.online,
+    this.onTap,
+  });
+
+  final MobileHostDescriptor? host;
+  final bool online;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
+    final colors = ComposerSurface.palette(brightness);
+    final visualHeight = ComposerControl.chipHeight(context);
+    final touchHeight = math.max(visualHeight, timelineTouchHeight(context));
+    final enabled = onTap != null;
+    final currentHost = host;
+    final interactive = currentHost?.isInteractive == true;
+    final dotColor = currentHost == null
+        ? colors.attention
+        : hostBadgeDisplayColor(currentHost.badgeColor, brightness);
+    final dimmed = currentHost != null && (!online || !interactive);
+    final foreground = !enabled
+        ? colors.faint
+        : !interactive
+        ? colors.attention
+        : colors.secondaryText;
+    final radius = BorderRadius.circular(ComposerRadius.headerChip);
+
+    return Tooltip(
+      message: '目标主机',
+      child: Semantics(
+        button: true,
+        enabled: enabled,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: radius,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minWidth: touchHeight,
+              minHeight: touchHeight,
+            ),
+            child: Align(
+              widthFactor: 1,
+              child: Container(
+                height: visualHeight,
+                constraints: const BoxConstraints(
+                  maxWidth: ComposerSpace.headerChipMaxWidth,
+                ),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: ComposerSpace.chipHeaderHorizontal,
+                ),
+                decoration: BoxDecoration(
+                  color: !interactive && enabled
+                      ? colors.attentionTint
+                      : Colors.transparent,
+                  borderRadius: radius,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox.square(
+                      dimension: 7,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: dimmed
+                              ? dotColor.withValues(alpha: 0.4)
+                              : dotColor,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: ComposerSpace.chipGap),
+                    Flexible(
+                      child: Text(
+                        currentHost?.name ?? '不可用主机',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ComposerType.chip(foreground),
+                      ),
+                    ),
+                    const SizedBox(width: ComposerSpace.chipGap),
+                    IconTheme(
+                      data: IconThemeData(
+                        color: !interactive && enabled
+                            ? colors.attention
+                            : colors.faint,
+                      ),
+                      child: const WorkspaceIcon(
+                        WorkspaceGlyph.chevronDown,
+                        size: ComposerControl.chipCaret,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

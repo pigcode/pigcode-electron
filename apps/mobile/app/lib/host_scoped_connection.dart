@@ -2,6 +2,10 @@ import 'package:flutter/foundation.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
+/// 返回连接对应的主机 ID：普通连接为 [localHostId]，[HostScopedConnection] 为其代理目标主机 ID。
+String hostIdOfConnection(MobileConnection? connection) =>
+    connection is HostScopedConnection ? connection.hostId : localHostId;
+
 /// 将 [MobileHostScope] 适配为 [MobileConnection] 接口，供当前依赖 [MobileConnection] 的
 /// 时间线 / Worktree 等子页面在远端主机作用域下安全收发 RPC 与已读回执。
 final class HostScopedConnection implements MobileConnection {
@@ -328,4 +332,15 @@ final class HostScopedConnection implements MobileConnection {
 
   @override
   Future<void> announceRelaySaved() => parent.announceRelaySaved();
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HostScopedConnection &&
+          identical(other.parent, parent) &&
+          identical(other.scope, scope);
+
+  @override
+  int get hashCode =>
+      Object.hash(identityHashCode(parent), identityHashCode(scope));
 }

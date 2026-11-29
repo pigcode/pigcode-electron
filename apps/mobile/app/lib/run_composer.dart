@@ -19,6 +19,8 @@ import 'composer/mention_editing_controller.dart';
 import 'composer/mobile_composer_card.dart';
 import 'composer/model_picker_sheet.dart';
 import 'composer/model_preferences.dart';
+import 'host_scoped_connection.dart';
+import 'host_scoped_id.dart';
 import 'local_drafts.dart';
 import 'message_queue_panel.dart';
 import 'run_command_journal.dart';
@@ -32,6 +34,7 @@ class RunComposer extends ConsumerStatefulWidget {
     required this.connection,
     required this.threadId,
     required this.online,
+    this.hostId,
     this.projectId,
     this.projects = const [],
     this.threads = const [],
@@ -51,6 +54,7 @@ class RunComposer extends ConsumerStatefulWidget {
 
   final MobileConnection connection;
   final String threadId;
+  final String? hostId;
   final String? projectId;
   final List<MobileProjectSummary> projects;
   final List<MobileThreadSummary> threads;
@@ -101,15 +105,21 @@ class _RunComposerState extends ConsumerState<RunComposer> {
       (_rememberedAttachmentsSupport ||
           connectionSupportsAttachments(widget.connection));
 
+  String get _effectiveHostId =>
+      widget.hostId ?? hostIdOfConnection(widget.connection);
+
+  HostScopedId get _threadRef =>
+      HostScopedId(_effectiveHostId, widget.threadId);
+
   @override
   void initState() {
     super.initState();
     _rememberedAttachmentsSupport = connectionSupportsAttachments(
       widget.connection,
     );
-    _draftStore = ThreadDraftStorage(
+    _draftStore = ThreadDraftStorage.scoped(
       widget.connection.computer.computerKey,
-      widget.threadId,
+      _threadRef,
       attachmentCache: ref.read(attachmentCacheProvider),
     );
     _initLocalAttachmentsIfNeeded();
@@ -152,14 +162,22 @@ class _RunComposerState extends ConsumerState<RunComposer> {
   @override
   void didUpdateWidget(covariant RunComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (connectionSupportsAttachments(widget.connection)) {
-      _rememberedAttachmentsSupport = true;
-    }
+    final oldHostId =
+        oldWidget.hostId ?? hostIdOfConnection(oldWidget.connection);
     final targetChanged =
         oldWidget.threadId != widget.threadId ||
+        oldHostId != _effectiveHostId ||
         oldWidget.connection.computer.computerKey !=
             widget.connection.computer.computerKey;
+    if (targetChanged) {
+      _rememberedAttachmentsSupport = connectionSupportsAttachments(
+        widget.connection,
+      );
+    } else if (connectionSupportsAttachments(widget.connection)) {
+      _rememberedAttachmentsSupport = true;
+    }
     if (oldWidget.threadId != widget.threadId ||
+        oldHostId != _effectiveHostId ||
         !identical(oldWidget.connection, widget.connection)) {
       _composerOverride = null;
       _composerNotice = null;
@@ -169,9 +187,9 @@ class _RunComposerState extends ConsumerState<RunComposer> {
     }
     if (targetChanged ||
         !identical(oldWidget.attachments, widget.attachments)) {
-      _draftStore = ThreadDraftStorage(
+      _draftStore = ThreadDraftStorage.scoped(
         widget.connection.computer.computerKey,
-        widget.threadId,
+        _threadRef,
         attachmentCache: ref.read(attachmentCacheProvider),
       );
       _initLocalAttachmentsIfNeeded();
@@ -429,7 +447,11 @@ class _RunComposerState extends ConsumerState<RunComposer> {
 
   @override
   Widget build(BuildContext context) {
-    final provider = runComposerProvider((widget.connection, widget.threadId));
+    final provider = runComposerProvider((
+      connection: widget.connection,
+      hostId: _effectiveHostId,
+      threadId: widget.threadId,
+    ));
     final commandState = ref.watch(provider);
     ref.listen(provider, (previous, next) {
       const method = MobileRunMethod.runStart;

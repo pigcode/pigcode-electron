@@ -11,7 +11,9 @@ import 'attachments/composer_attachments_controller.dart';
 import 'attachments/image_compressor.dart';
 import 'composer/composer_suggestion_panel.dart';
 import 'composer/mention_editing_controller.dart';
+import 'host_scoped_id.dart';
 import 'local_drafts.dart';
+import 'logical_projects.dart';
 import 'mobile_glass.dart';
 import 'offline_cache.dart';
 import 'preview/preview_tab.dart';
@@ -23,10 +25,12 @@ import 'run_composer_state.dart';
 import 'run_changes_card.dart';
 import 'run_diff_screen.dart';
 import 'share/share_receiver.dart';
+import 'theme_colors.dart';
 import 'thread_read_receipt.dart';
 import 'timeline/notice_line.dart';
 import 'timeline/optimistic_user_bubble.dart';
 import 'timeline/request_card.dart';
+import 'timeline/timeline_tokens.dart';
 import 'timeline_view.dart';
 import 'timeline_work.dart';
 import 'workbench/file_viewer_screen.dart';
@@ -114,6 +118,8 @@ class TimelinePane extends ConsumerStatefulWidget {
     required this.connection,
     required this.threadId,
     required this.online,
+    this.hostId = localHostId,
+    this.hostDescriptor,
     this.projectId,
     this.projects = const [],
     this.threads = const [],
@@ -129,6 +135,8 @@ class TimelinePane extends ConsumerStatefulWidget {
   });
 
   final MobileConnection? connection;
+  final String hostId;
+  final MobileHostDescriptor? hostDescriptor;
   final String threadId;
   final String? projectId;
   final List<MobileProjectSummary> projects;
@@ -177,8 +185,43 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
   String? _handledLiveShareId;
   final _text = ComposerTextEditingController();
   double _composerHeight = 0;
+  double _readOnlyBannerHeight = 0;
   PendingSend? _lastUnconfirmedSend;
   final _optimisticAttachments = <String, List<MobileAttachmentRef>>{};
+
+  HostScopedId get _threadRef => HostScopedId(widget.hostId, widget.threadId);
+
+  bool get _hostReadOnly =>
+      widget.hostDescriptor != null && !widget.hostDescriptor!.isInteractive;
+
+  bool get _effectiveOnline => widget.online && !_hostReadOnly;
+
+  void _initDraftControllers() {
+    _attachments?.dispose();
+    _attachments = null;
+    _draftStore = null;
+    final key = widget.computerKey;
+    if (key != null) {
+      final cache = ref.read(attachmentCacheProvider);
+      _draftStore = ThreadDraftStorage.scoped(
+        key,
+        _threadRef,
+        attachmentCache: cache,
+      );
+      _attachments = ComposerAttachmentsController(
+        computerKey: key,
+        cache: cache,
+        compressor: ref.read(imageCompressorProvider),
+        connection: widget.connection,
+        online: _effectiveOnline,
+        onDraftChanged: (records) {
+          final store = _draftStore;
+          if (store == null) return;
+          unawaited(store.saveAttachments(records).catchError((Object _) {}));
+        },
+      );
+    }
+  }
 
   @override
   void initState() {
@@ -187,27 +230,7 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
       widget.connection,
     );
     _restoreHistory();
-    final key = widget.computerKey;
-    if (key != null) {
-      final cache = ref.read(attachmentCacheProvider);
-      _draftStore = ThreadDraftStorage(
-        key,
-        widget.threadId,
-        attachmentCache: cache,
-      );
-      _attachments = ComposerAttachmentsController(
-        computerKey: key,
-        cache: cache,
-        compressor: ref.read(imageCompressorProvider),
-        connection: widget.connection,
-        online: widget.online,
-        onDraftChanged: (records) {
-          final store = _draftStore;
-          if (store == null) return;
-          unawaited(store.saveAttachments(records).catchError((Object _) {}));
-        },
-      );
-    }
+    _initDraftControllers();
     _text.addListener(_saveEditedText);
     _restoreDraft();
   }
@@ -215,17 +238,38 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
   @override
   void didUpdateWidget(covariant TimelinePane oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (connectionSupportsAttachments(widget.connection)) {
-      _rememberedAttachmentsSupport = true;
-    }
-    if (!identical(oldWidget.cache, widget.cache)) {
+    final targetChanged =
+        oldWidget.hostId != widget.hostId ||
+        oldWidget.threadId != widget.threadId ||
+        oldWidget.computerKey != widget.computerKey;
+    if (targetChanged) {
+      _rememberedAttachmentsSupport = connectionSupportsAttachments(
+        widget.connection,
+      );
       _latest = null;
       _resumeFrom = null;
+      _draftReady = false;
+      _draftError = false;
+      _observedText = '';
+      _text.text = '';
+      _lastUnconfirmedSend = null;
+      _optimisticAttachments.clear();
+      _initDraftControllers();
       _restoreHistory();
-    } else if (!identical(oldWidget.connection, widget.connection)) {
-      _resumeFrom = _latest;
+      _restoreDraft();
+    } else {
+      if (connectionSupportsAttachments(widget.connection)) {
+        _rememberedAttachmentsSupport = true;
+      }
+      if (!identical(oldWidget.cache, widget.cache)) {
+        _latest = null;
+        _resumeFrom = null;
+        _restoreHistory();
+      } else if (!identical(oldWidget.connection, widget.connection)) {
+        _resumeFrom = _latest;
+      }
     }
-    _attachments?.updateConnection(widget.connection, online: widget.online);
+    _attachments?.updateConnection(widget.connection, online: _effectiveOnline);
     _maybeApplyLiveShare();
   }
 
@@ -238,19 +282,24 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
 
   void _restoreHistory() {
     final cache = widget.cache;
+    final threadRef = _threadRef;
     _historyReady = cache == null;
     if (cache == null) return;
     unawaited(
-      cache.readTimeline(widget.threadId).catchError((Object _) => null).then((
-        history,
-      ) {
-        if (!mounted || !identical(widget.cache, cache)) return;
-        setState(() {
-          _historyReady = true;
-          _latest = history?.snapshot;
-          _resumeFrom = _latest;
-        });
-      }),
+      _loadScopedTimeline(cache, threadRef).catchError((Object _) => null).then(
+        (history) {
+          if (!mounted ||
+              !identical(widget.cache, cache) ||
+              _threadRef != threadRef) {
+            return;
+          }
+          setState(() {
+            _historyReady = true;
+            _latest = history?.snapshot;
+            _resumeFrom = _latest;
+          });
+        },
+      ),
     );
   }
 
@@ -264,7 +313,7 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
     unawaited(
       store.readFull().then(
         (restored) async {
-          if (!mounted) return;
+          if (!mounted || !identical(_draftStore, store)) return;
           setState(() {
             _observedText = restored.text;
             _text.text = restored.text;
@@ -280,7 +329,7 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
           if (mounted) _maybeApplyLiveShare();
         },
         onError: (Object _) {
-          if (mounted) {
+          if (mounted && identical(_draftStore, store)) {
             setState(() {
               _draftReady = true;
               _draftError = true;
@@ -296,7 +345,8 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
     final share = widget.liveShare;
     if (share == null ||
         share.forNewThread ||
-        share.threadId != widget.threadId ||
+        share.threadId == null ||
+        HostScopedId.parseWireThreadId(share.threadId!) != _threadRef ||
         share.id == _handledLiveShareId ||
         !_draftReady) {
       return;
@@ -340,7 +390,9 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
   Widget build(BuildContext context) {
     final connection = widget.connection;
     final threadId = widget.threadId;
-    final provider = connection != null && widget.online && _historyReady
+    final threadRef = _threadRef;
+    final effectiveOnline = _effectiveOnline;
+    final provider = connection != null && effectiveOnline && _historyReady
         ? _timelineProvider((connection, threadId, _resumeFrom))
         : null;
     final selected = provider == null ? null : ref.watch(provider);
@@ -349,21 +401,24 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
       ref.listen(provider, (previous, next) {
         final snapshot = next.value?.snapshot;
         final cache = widget.cache;
-        if (snapshot == null || !widget.online) return;
+        if (snapshot == null || !effectiveOnline) return;
         if (!identical(snapshot.events, previous?.value?.snapshot.events)) {
           final now = DateTime.now();
           if (cache != null) {
             unawaited(
-              cache
-                  .saveTimeline(threadId, snapshot, now)
-                  .catchError((Object _) {}),
+              _saveScopedTimeline(
+                cache,
+                threadRef,
+                snapshot,
+                now,
+              ).catchError((Object _) {}),
             );
           }
         }
       });
     }
 
-    final online = current != null && widget.online;
+    final online = current != null && effectiveOnline;
     if (online) _latest = current.snapshot;
     final snapshot = _latest;
     final errors = current?.problem ?? selected?.error;
@@ -380,9 +435,16 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
         ? null
         : () => ref.read(provider.notifier).retry();
     final topInset = MobileChromeInsets.topOf(context);
+    final hostReadOnlyBanner = _buildHostReadOnlyBanner(context);
+    final effectiveTopInset =
+        topInset + (hostReadOnlyBanner != null ? _readOnlyBannerHeight + 8 : 0);
     final runProvider =
         online && connection != null && connection.supportsRunCommands
-        ? runComposerProvider((connection, threadId))
+        ? runComposerProvider((
+            connection: connection,
+            hostId: widget.hostId,
+            threadId: threadId,
+          ))
         : null;
     final runState = runProvider == null ? null : ref.watch(runProvider).value;
     final optimistic = _resolveOptimisticMessage(
@@ -396,7 +458,7 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
       timeline = TimelineView(
         snapshot: snapshot,
         online: online,
-        topInset: topInset,
+        topInset: effectiveTopInset,
         bottomInset: _composerHeight,
         optimisticMessage: optimistic,
         onTapOptimisticFailed: optimistic != null && optimistic.actionable
@@ -505,13 +567,28 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
             child: snapshot == null
                 ? Padding(
                     padding: EdgeInsets.only(
-                      top: topInset,
+                      top: effectiveTopInset,
                       bottom: _composerHeight,
                     ),
                     child: timeline,
                   )
                 : timeline,
           ),
+          if (hostReadOnlyBanner != null)
+            Positioned(
+              top: topInset + 4,
+              left: 12,
+              right: 12,
+              child: _MeasureSize(
+                onChange: (size) {
+                  if (!mounted) return;
+                  if ((_readOnlyBannerHeight - size.height).abs() > 0.5) {
+                    setState(() => _readOnlyBannerHeight = size.height);
+                  }
+                },
+                child: hostReadOnlyBanner,
+              ),
+            ),
           if (snapshot != null && _composerHeight > 0)
             Positioned(
               left: 0,
@@ -560,11 +637,68 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
       connection: connection,
       unread: reading?.unread == true,
       visit: reading?.visit ?? 0,
-      confirm: reading != null && connection?.supportsSidebarCommands == true
+      confirm:
+          effectiveOnline &&
+              reading != null &&
+              connection?.supportsSidebarCommands == true
           ? (target) =>
                 connection!.sidebarCommands.acknowledgeRead(threadId, target)
           : null,
       child: content,
+    );
+  }
+
+  Widget? _buildHostReadOnlyBanner(BuildContext context) {
+    final host = widget.hostDescriptor;
+    if (host == null || host.isInteractive) return null;
+    final brightness = Theme.of(context).brightness;
+    final colors = brightness == Brightness.dark ? pigcodeDark : pigcodeLight;
+    final needsUpdate =
+        host.status == MobileHostStatus.incompatible ||
+        (host.status.isOnline && !host.proxySupported);
+    final label = needsUpdate ? '需更新该远程主机上的 Pigcode' : '主机离线（只读缓存）';
+    final dotColor = hostBadgeDisplayColor(host.badgeColor, brightness);
+
+    return DecoratedBox(
+      key: needsUpdate
+          ? const ValueKey('timeline-host-update-banner')
+          : const ValueKey('timeline-host-offline-banner'),
+      decoration: BoxDecoration(
+        color: needsUpdate ? colors.attentionTint : colors.field,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: needsUpdate
+              ? colors.attention.withValues(alpha: 0.25)
+              : colors.divider,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            SizedBox.square(
+              dimension: 7,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: dotColor.withValues(alpha: 0.55),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TimelineType.smallStyle(
+                  needsUpdate ? colors.attention : colors.secondaryText,
+                ).copyWith(fontWeight: FontWeight.w500),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -759,7 +893,7 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
       if (cached != null) return cached;
     }
     final connection = widget.connection;
-    if (!widget.online || !connectionSupportsAttachments(connection)) {
+    if (!_effectiveOnline || !connectionSupportsAttachments(connection)) {
       return null;
     }
     final data = await connection!.readAttachmentThumb(
@@ -780,7 +914,7 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
       if (cached != null) return cached;
     }
     final connection = widget.connection;
-    if (!widget.online || !connectionSupportsAttachments(connection)) {
+    if (!_effectiveOnline || !connectionSupportsAttachments(connection)) {
       return null;
     }
     final data = await connection!.readAttachmentFull(
@@ -900,6 +1034,7 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
           0;
       composer = RunComposer(
         connection: connection,
+        hostId: widget.hostId,
         threadId: threadId,
         projectId: widget.projectId,
         projects: widget.projects,
@@ -1049,10 +1184,16 @@ class _TimelinePaneState extends ConsumerState<TimelinePane> {
 
     if (isLocalhostPreviewUrl(trimmed)) {
       final connection = widget.connection;
-      if (!widget.online || connection == null) {
+      if (!_effectiveOnline || connection == null) {
         ScaffoldMessenger.maybeOf(context)
           ?..hideCurrentSnackBar()
-          ..showSnackBar(const SnackBar(content: Text('电脑当前离线，连接后再打开本机预览')));
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                _hostReadOnly ? '远程主机不可用，恢复在线后再打开本机预览' : '电脑当前离线，连接后再打开本机预览',
+              ),
+            ),
+          );
         return;
       }
       if (!connectionSupportsPreviewTunnel(connection)) {
@@ -1300,5 +1441,29 @@ class _MeasureSizeState extends State<_MeasureSize> {
       }
     });
     return widget.child;
+  }
+}
+
+Future<CachedTimeline?> _loadScopedTimeline(
+  ComputerOfflineCache cache,
+  HostScopedId ref,
+) async {
+  try {
+    return await cache.loadScopedTimeline(ref);
+  } on NoSuchMethodError {
+    return cache.readTimeline(ref.storageKey);
+  }
+}
+
+Future<void> _saveScopedTimeline(
+  ComputerOfflineCache cache,
+  HostScopedId ref,
+  TimelineSnapshot snapshot,
+  DateTime syncedAt,
+) async {
+  try {
+    await cache.saveScopedTimeline(ref, snapshot, syncedAt);
+  } on NoSuchMethodError {
+    await cache.saveTimeline(ref.storageKey, snapshot, syncedAt);
   }
 }

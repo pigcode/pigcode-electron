@@ -1,5 +1,6 @@
 import 'package:pigcode_client/pigcode_client.dart';
 
+import 'host_scoped_id.dart';
 import 'mobile_command_journal.dart';
 
 sealed class PendingRunCommand implements JournalCommand {
@@ -76,6 +77,14 @@ class RunCommandJournal {
     : _journal = MobileCommandJournal(
         connection,
         threadId,
+        PendingRunCommand.decode,
+      );
+
+  /// 按 [HostScopedId] 隔离跨主机运行命令日志；本地主机沿用既有槽位。
+  RunCommandJournal.scoped(MobileConnection connection, HostScopedId thread)
+    : _journal = MobileCommandJournal.scoped(
+        connection,
+        thread,
         PendingRunCommand.decode,
       );
 

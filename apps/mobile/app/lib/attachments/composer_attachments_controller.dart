@@ -269,6 +269,69 @@ class ComposerAttachmentsController extends ChangeNotifier {
     }
   }
 
+  /// 切换目标执行主机时丢弃旧主机签发的服务端附件引用，保留本地草稿副本并按需向新主机重传。
+  void resetRemoteRefsForHostSwitch(
+    MobileConnection? connection, {
+    required bool online,
+  }) {
+    if (_disposed) return;
+    _connection = connection;
+    _online = online;
+    if (_entries.isEmpty) {
+      if (_bannerError != null) {
+        _bannerError = null;
+        _notify();
+      }
+      return;
+    }
+    var mutated = false;
+    final retained = <_AttachmentEntry>[];
+    for (final entry in _entries) {
+      entry.cancelToken?.cancel();
+      entry.cancelToken = null;
+      entry.uploadTask = null;
+      if (entry.status == ComposerAttachmentStatus.preparing) {
+        retained.add(entry);
+        continue;
+      }
+      if (entry.draftFileName == null && entry.previewBytes == null) {
+        entry.removed = true;
+        mutated = true;
+        continue;
+      }
+      if (entry.remoteRef != null ||
+          entry.status != ComposerAttachmentStatus.localOffline) {
+        entry
+          ..remoteRef = null
+          ..progress = 0
+          ..errorMessage = null
+          ..status = ComposerAttachmentStatus.localOffline;
+        mutated = true;
+      }
+      retained.add(entry);
+    }
+    final clearedBanner = _bannerError != null;
+    if (clearedBanner) {
+      _bannerError = null;
+    }
+    if (mutated) {
+      _entries
+        ..clear()
+        ..addAll(retained);
+      _notify();
+      _emitDraft();
+    } else if (clearedBanner) {
+      _notify();
+    }
+    if (_canUploadNow) {
+      for (final entry in _entries) {
+        if (entry.status == ComposerAttachmentStatus.localOffline) {
+          _startUpload(entry);
+        }
+      }
+    }
+  }
+
   /// 供相册选图、拍照与 `#147` 系统分享统一调用的本地图片添加入口。
   Future<void> addLocalFiles(List<String> paths) async {
     if (_disposed || paths.isEmpty) return;
@@ -486,8 +549,8 @@ class ComposerAttachmentsController extends ChangeNotifier {
     } finally {
       if (identical(entry.cancelToken, token)) {
         entry.cancelToken = null;
+        entry.uploadTask = null;
       }
-      entry.uploadTask = null;
     }
   }
 

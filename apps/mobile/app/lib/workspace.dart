@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_client/pigcode_client.dart';
@@ -151,9 +152,12 @@ class MobileWorkspace extends ConsumerStatefulWidget {
 
 class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
   MultiHostWorkspaceData? _lastMultiHost;
+  MobileHostCatalog? _latestLiveCatalog;
+  MobileConnection? _latestLiveCatalogOwner;
   SidebarSnapshot? _reportedSidebar;
   final Map<String, List<String>> _timelinePreviewUrls = {};
   final Map<String, HostScopedConnection> _scopedConnections = {};
+  final Set<VoidCallback> _hostScopedSyncCallbacks = {};
   MobileConnection? _scopedConnectionOwner;
   late final ValueNotifier<MobileConnection?> _connectionNotifier =
       ValueNotifier<MobileConnection?>(
@@ -174,6 +178,71 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
         _connectionNotifier.value = next;
       }
     });
+  }
+
+  void _syncHostScopedScreensNow() {
+    if (!mounted || _hostScopedSyncCallbacks.isEmpty) return;
+    for (final callback in List<VoidCallback>.of(_hostScopedSyncCallbacks)) {
+      callback();
+    }
+  }
+
+  void _scheduleSyncHostScopedScreens() {
+    if (_hostScopedSyncCallbacks.isEmpty) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncHostScopedScreensNow();
+    });
+  }
+
+  /// 为指定 `hostId` 打开依赖实时连接流的子页面（工作台、终端、Worktree、绑定目录等）：
+  /// - 本地主机直接复用 `_connectionNotifier`；
+  /// - 远端主机派生受控的 `ValueNotifier<MobileConnection?>`，同时追踪宿主断连重连
+  ///   与远端主机在线/离线状态变化，关闭时安全解除监听并释放。
+  Future<void> _openHostScopedScreen(
+    String hostId,
+    Future<void> Function(ValueListenable<MobileConnection?> scopedNotifier)
+    open,
+  ) async {
+    if (hostId == localHostId) {
+      await open(_connectionNotifier);
+      return;
+    }
+    MobileConnection? resolve() {
+      final liveConn = _connectionNotifier.value;
+      if (liveConn == null) return null;
+      final catalog = identical(_latestLiveCatalogOwner, liveConn)
+          ? _latestLiveCatalog
+          : null;
+      if (catalog == null) {
+        if (_lastMultiHost != null || liveConn.supportsHostProxy) {
+          return null;
+        }
+        return _connectionForHost(liveConn, hostId, null);
+      }
+      final host = catalog.hosts.where((item) => item.id == hostId).firstOrNull;
+      if (host == null || !host.isInteractive) return null;
+      return _connectionForHost(liveConn, hostId, host);
+    }
+
+    final scopedNotifier = ValueNotifier<MobileConnection?>(resolve());
+    void syncScopedConnection() {
+      final next = resolve();
+      if (!identical(scopedNotifier.value, next)) {
+        scopedNotifier.value = next;
+      }
+    }
+
+    _connectionNotifier.addListener(syncScopedConnection);
+    _hostScopedSyncCallbacks.add(syncScopedConnection);
+    try {
+      await open(scopedNotifier);
+    } finally {
+      _hostScopedSyncCallbacks.remove(syncScopedConnection);
+      if (mounted) {
+        _connectionNotifier.removeListener(syncScopedConnection);
+      }
+      scopedNotifier.dispose();
+    }
   }
 
   MobileConnection? _connectionForHost(
@@ -228,6 +297,7 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
 
   @override
   void dispose() {
+    _hostScopedSyncCallbacks.clear();
     _scopedConnections.clear();
     _connectionNotifier.dispose();
     super.dispose();
@@ -272,6 +342,11 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     if (!identical(oldWidget.connection, widget.connection)) {
       _scopedConnections.clear();
       _scopedConnectionOwner = widget.connection;
+      _latestLiveCatalog = null;
+      _latestLiveCatalogOwner = null;
+    } else if (!widget.connected) {
+      _latestLiveCatalog = null;
+      _latestLiveCatalogOwner = null;
     }
     if (!identical(oldWidget.cache, widget.cache)) {
       _lastMultiHost = null;
@@ -530,49 +605,47 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     required String fallbackComputerName,
   }) async {
     final computer = widget.computer;
-    if (hostId == localHostId) {
-      await showProjectWorktrees(
-        viewContext,
-        connectionListenable: _connectionNotifier,
-        projectId: project.id,
-        projectName: project.name,
-        computerName: fallbackComputerName,
-        computerKey: computer?.computerKey,
-        hosts: widget.computers,
-        connectHost: widget.connectWorktreeHost,
-      );
-      return;
-    }
-    final scopedConn = _connectionForHost(activeConnection, hostId, host);
-    if (scopedConn == null) return;
-    final scopedNotifier = ValueNotifier<MobileConnection?>(scopedConn);
-    void syncScopedConnection() {
-      final liveConn = _connectionNotifier.value;
-      scopedNotifier.value = liveConn == null
-          ? null
-          : _connectionForHost(
-              liveConn,
-              hostId,
-              _lastMultiHost?.hostOf(hostId) ?? host,
-            );
-    }
-
-    _connectionNotifier.addListener(syncScopedConnection);
-    try {
-      await showProjectWorktrees(
+    _connectionNotifier.value = activeConnection;
+    await _openHostScopedScreen(hostId, (scopedNotifier) {
+      if (hostId != localHostId && scopedNotifier.value == null) {
+        return Future<void>.value();
+      }
+      return showProjectWorktrees(
         viewContext,
         connectionListenable: scopedNotifier,
         projectId: project.id,
         projectName: project.name,
-        computerName: host?.name ?? fallbackComputerName,
+        computerName: hostId == localHostId
+            ? fallbackComputerName
+            : (host?.name ?? fallbackComputerName),
         computerKey: computer?.computerKey,
         hosts: widget.computers,
         connectHost: widget.connectWorktreeHost,
       );
-    } finally {
-      _connectionNotifier.removeListener(syncScopedConnection);
-      scopedNotifier.dispose();
+    });
+  }
+
+  Future<MobileManagedProject?> _bindProjectOnHost(
+    BuildContext viewContext, {
+    required String hostId,
+    required String projectName,
+    required MobileConnection? activeConnection,
+    required VoidCallback? refreshWorkspace,
+  }) async {
+    _connectionNotifier.value = activeConnection;
+    MobileManagedProject? added;
+    await _openHostScopedScreen(hostId, (scopedNotifier) async {
+      if (scopedNotifier.value == null) return;
+      added = await ProjectDirectoryPickerScreen.open(
+        viewContext,
+        connectionListenable: scopedNotifier,
+        projectName: projectName,
+      );
+    });
+    if (mounted && added != null) {
+      refreshWorkspace?.call();
     }
+    return added;
   }
 
   MultiHostWorkspaceData _mergeMultiHostPreservingLoading(
@@ -604,7 +677,35 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
             cache: widget.cache,
           ));
     final data = provider == null ? null : ref.watch(provider);
+    if (provider != null) {
+      ref.listen(provider, (_, next) {
+        if (next != null && widget.connected && next.online) {
+          _latestLiveCatalog = next.catalog;
+          _latestLiveCatalogOwner = connection;
+          if (next.hasAnySnapshot) {
+            _lastMultiHost = _mergeMultiHostPreservingLoading(
+              next,
+              _lastMultiHost,
+            );
+          }
+        } else if (next == null || !next.online || !widget.connected) {
+          _latestLiveCatalog = null;
+          _latestLiveCatalogOwner = null;
+          if (_connectionNotifier.value != null) {
+            _connectionNotifier.value = null;
+          }
+        }
+        _syncHostScopedScreensNow();
+      });
+    }
     final connected = widget.connected && (data == null || data.online);
+    if (!connected) {
+      _latestLiveCatalog = null;
+      _latestLiveCatalogOwner = null;
+    } else if (data != null && data.online) {
+      _latestLiveCatalog = data.catalog;
+      _latestLiveCatalogOwner = connection;
+    }
     final online = connected && data != null && data.hasAnySnapshot;
     final mergedLive = online
         ? _mergeMultiHostPreservingLoading(data, _lastMultiHost)
@@ -613,6 +714,7 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     final activeMultiHost =
         mergedLive ??
         _lastMultiHost?.asOffline(error: connected ? data?.error : null);
+    _scheduleSyncHostScopedScreens();
     _reportSidebarIfChanged();
     _reportActiveHostIfChanged(connected ? connection : null, activeMultiHost);
     final draftLink = online && connection?.supportsDraftCommands == true
@@ -652,6 +754,108 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
         if (host == null || !host.isInteractive) return null;
       }
       return sidebarCommandsForHost(connection, hostId);
+    }
+
+    bool isHostUnavailable(String hostId, MobileHostDescriptor? host) =>
+        (hostId != localHostId &&
+            activeMultiHost != null &&
+            (host == null || !host.isInteractive)) ||
+        (host != null && !host.isInteractive);
+
+    bool canOpenTerminalOnHost(String hostId) {
+      if (!online || connection == null) return false;
+      final host = activeMultiHost?.hostOf(hostId);
+      if (isHostUnavailable(hostId, host)) return false;
+      final targetConn = _connectionForHost(connection, hostId, host);
+      return connectionSupportsTerminal(targetConn);
+    }
+
+    bool canOpenWorkbenchOnHost(String hostId) {
+      if (!online || connection == null) return false;
+      final host = activeMultiHost?.hostOf(hostId);
+      if (isHostUnavailable(hostId, host)) return false;
+      final targetConn = _connectionForHost(connection, hostId, host);
+      return connectionSupportsWorkbenchRead(targetConn) ||
+          connectionSupportsPreviewTunnel(targetConn);
+    }
+
+    void openTerminalScoped(
+      BuildContext viewContext,
+      HostScopedId threadRef,
+      MobileThreadSummary thread,
+    ) {
+      final active = connection;
+      if (active == null) return;
+      final host = activeMultiHost?.hostOf(threadRef.hostId);
+      if (isHostUnavailable(threadRef.hostId, host)) return;
+      _connectionNotifier.value = active;
+      unawaited(
+        _openHostScopedScreen(threadRef.hostId, (scopedNotifier) {
+          if (scopedNotifier.value == null) return Future<void>.value();
+          return MobileTerminalScreen.open(
+            viewContext,
+            connectionListenable: scopedNotifier,
+            threadId: thread.id,
+            threadTitle: thread.title,
+          );
+        }),
+      );
+    }
+
+    void openWorkbenchScoped(
+      BuildContext viewContext,
+      HostScopedId threadRef,
+      MobileThreadSummary thread,
+    ) {
+      final active = connection;
+      if (active == null) return;
+      final host = activeMultiHost?.hostOf(threadRef.hostId);
+      if (isHostUnavailable(threadRef.hostId, host)) return;
+      _connectionNotifier.value = active;
+      final previewKey = threadRef.storageKey;
+      final threadBusy =
+          thread.status == MobileThreadStatus.running ||
+          thread.status == MobileThreadStatus.queued ||
+          thread.status == MobileThreadStatus.waitingApproval;
+      unawaited(
+        _openHostScopedScreen(threadRef.hostId, (scopedNotifier) {
+          final scopedConn = scopedNotifier.value;
+          if (scopedConn == null) return Future<void>.value();
+          final hostSupportsWorkbench = connectionSupportsWorkbenchRead(
+            scopedConn,
+          );
+          final hostSupportsPreview = connectionSupportsPreviewTunnel(
+            scopedConn,
+          );
+          if (!hostSupportsWorkbench && !hostSupportsPreview) {
+            return Future<void>.value();
+          }
+          return MobileWorkbenchScreen.open(
+            viewContext,
+            connection: scopedConn,
+            connectionListenable: scopedNotifier,
+            threadId: thread.id,
+            title: thread.title,
+            threadBusy: threadBusy,
+            initialTab: hostSupportsWorkbench
+                ? MobileWorkbenchTab.files
+                : MobileWorkbenchTab.preview,
+            openExternalUrl: widget.openExternalUrl,
+            connectionPreviewTabBuilder: hostSupportsPreview
+                ? (_, liveConnection) => PreviewTab(
+                    connection: liveConnection,
+                    threadId: thread.id,
+                    computerKey: computer?.computerKey,
+                    timelineUrls: _timelinePreviewUrls[previewKey] ?? const [],
+                    timelineUrlsProvider: () =>
+                        _timelinePreviewUrls[previewKey] ?? const [],
+                    openExternalUrl: widget.openExternalUrl,
+                    webViewBuilder: widget.previewWebViewBuilder,
+                  )
+                : null,
+          );
+        }),
+      );
     }
 
     return WorkspaceView(
@@ -812,62 +1016,30 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
             )
           : null,
       onOpenTerminal: canOpenTerminal
-          ? (context, thread) {
-              if (connection == null) return;
-              _connectionNotifier.value = connection;
-              unawaited(
-                MobileTerminalScreen.open(
-                  context,
-                  connectionListenable: _connectionNotifier,
-                  threadId: thread.id,
-                  threadTitle: thread.title,
-                ),
-              );
-            }
+          ? (viewContext, thread) => openTerminalScoped(
+              viewContext,
+              HostScopedId.local(thread.id),
+              thread,
+            )
+          : null,
+      onOpenTerminalScoped: online && connection != null
+          ? openTerminalScoped
+          : null,
+      canOpenTerminalOnHost: online && connection != null
+          ? canOpenTerminalOnHost
           : null,
       onOpenWorkbench: canOpenWorkbench
-          ? (context, thread) {
-              final active = connection;
-              if (active == null) return;
-              _connectionNotifier.value = active;
-              final previewKey =
-                  (_selectedThreadRef != null &&
-                              _selectedThreadRef!.id == thread.id
-                          ? _selectedThreadRef!
-                          : HostScopedId.local(thread.id))
-                      .storageKey;
-              final threadBusy =
-                  thread.status == MobileThreadStatus.running ||
-                  thread.status == MobileThreadStatus.queued ||
-                  thread.status == MobileThreadStatus.waitingApproval;
-              unawaited(
-                MobileWorkbenchScreen.open(
-                  context,
-                  connection: active,
-                  connectionListenable: _connectionNotifier,
-                  threadId: thread.id,
-                  title: thread.title,
-                  threadBusy: threadBusy,
-                  initialTab: supportsWorkbench
-                      ? MobileWorkbenchTab.files
-                      : MobileWorkbenchTab.preview,
-                  openExternalUrl: widget.openExternalUrl,
-                  connectionPreviewTabBuilder: supportsPreview
-                      ? (_, liveConnection) => PreviewTab(
-                          connection: liveConnection,
-                          threadId: thread.id,
-                          computerKey: computer?.computerKey,
-                          timelineUrls:
-                              _timelinePreviewUrls[previewKey] ?? const [],
-                          timelineUrlsProvider: () =>
-                              _timelinePreviewUrls[previewKey] ?? const [],
-                          openExternalUrl: widget.openExternalUrl,
-                          webViewBuilder: widget.previewWebViewBuilder,
-                        )
-                      : null,
-                ),
-              );
-            }
+          ? (viewContext, thread) => openWorkbenchScoped(
+              viewContext,
+              HostScopedId.local(thread.id),
+              thread,
+            )
+          : null,
+      onOpenWorkbenchScoped: online && connection != null
+          ? openWorkbenchScoped
+          : null,
+      canOpenWorkbenchOnHost: online && connection != null
+          ? canOpenWorkbenchOnHost
           : null,
       openReminder: widget.openReminder,
       openShareTarget: widget.openShareTarget,
@@ -886,45 +1058,67 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
       presented: widget.presented,
       sidebarCommands: resolveCommandsForHost(localHostId),
       commandsForHost: online ? resolveCommandsForHost : null,
-      draft: draftLink != null || localDrafts
-          ? (projectId, fallbackProjectId, onAccepted, onProjectNameChanged) =>
-                NewThreadDraft(
-                  connection: draftLink,
-                  computerKey: computer?.computerKey,
-                  deviceId: widget.deviceId,
-                  projects: _lastSidebar?.projects ?? const [],
-                  threads: _lastSidebar?.threads ?? const [],
-                  online: draftLink != null,
-                  projectId: projectId,
-                  fallbackProjectId: fallbackProjectId,
-                  hosts: widget.computers,
-                  transfer: widget.openDraftTransfer,
-                  onSelectHost: widget.onSelectDraftHost == null
-                      ? null
-                      : (entry, transfer) => widget.onSelectDraftHost?.call(
-                          entry.profile,
-                          transfer,
-                        ),
-                  onManageWorktrees: manageWorktrees,
-                  onBindProject: canManageProjects
-                      ? (viewContext, name) async {
-                          final added = await ProjectDirectoryPickerScreen.open(
-                            viewContext,
-                            connectionListenable: _connectionNotifier,
-                            projectName: name,
-                          );
-                          if (mounted && added != null && provider != null) {
-                            await ref.read(provider.notifier).refresh();
-                          }
-                          return added;
-                        }
-                      : null,
-                  onAccepted: onAccepted,
-                  onProjectNameChanged: onProjectNameChanged,
-                  liveShare: widget.liveShare?.forNewThread == true
-                      ? widget.liveShare
-                      : null,
-                )
+      scopedDraft: draftLink != null || localDrafts
+          ? (
+              initialHostId,
+              projectId,
+              fallbackProjectId,
+              onAcceptedScoped,
+              onProjectNameChanged,
+            ) => NewThreadDraft(
+              connection: draftLink,
+              computerKey: computer?.computerKey,
+              deviceId: widget.deviceId,
+              multiHost: activeMultiHost,
+              initialHostId: initialHostId,
+              fallbackHostId: _selectedThreadRef?.hostId,
+              projects: _lastSidebar?.projects ?? const [],
+              threads: _lastSidebar?.threads ?? const [],
+              online: draftLink != null,
+              projectId: projectId,
+              fallbackProjectId: fallbackProjectId,
+              hosts: widget.computers,
+              transfer: widget.openDraftTransfer,
+              onSelectHost: widget.onSelectDraftHost == null
+                  ? null
+                  : (entry, transfer) =>
+                        widget.onSelectDraftHost?.call(entry.profile, transfer),
+              onManageWorktrees: manageWorktrees,
+              onManageWorktreesOnHost: canManageWorktrees
+                  ? (viewContext, hostId, project) => _manageWorktreesOnHost(
+                      viewContext,
+                      hostId: hostId,
+                      project: project,
+                      activeConnection: connection ?? _connectionNotifier.value,
+                      host: activeMultiHost?.hostOf(hostId),
+                      fallbackComputerName: computerName,
+                    )
+                  : null,
+              onBindProject: canManageProjects
+                  ? (viewContext, name) => _bindProjectOnHost(
+                      viewContext,
+                      hostId: localHostId,
+                      projectName: name,
+                      activeConnection: connection ?? _connectionNotifier.value,
+                      refreshWorkspace: refreshWorkspace,
+                    )
+                  : null,
+              onBindProjectOnHost: canManageProjects
+                  ? (viewContext, hostId, name) => _bindProjectOnHost(
+                      viewContext,
+                      hostId: hostId,
+                      projectName: name,
+                      activeConnection: connection ?? _connectionNotifier.value,
+                      refreshWorkspace: refreshWorkspace,
+                    )
+                  : null,
+              onAccepted: (_) {},
+              onAcceptedScoped: onAcceptedScoped,
+              onProjectNameChanged: onProjectNameChanged,
+              liveShare: widget.liveShare?.forNewThread == true
+                  ? widget.liveShare
+                  : null,
+            )
           : null,
       scopedTimeline:
           (threadRef, host, thread, hostOnline, onSynced, presentation) {
@@ -937,13 +1131,15 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
             return TimelinePane(
               key: ValueKey(threadRef.storageKey),
               connection: hostConn,
+              hostId: threadRef.hostId,
+              hostDescriptor: host,
               threadId: thread.id,
               projectId: thread.projectId,
               projects: hostSnapshot?.projects ?? const [],
               threads: hostSnapshot?.threads ?? const [],
               online: hostOnline && hostConn != null,
-              cache: threadRef.isLocal ? widget.cache : null,
-              computerKey: threadRef.isLocal ? computer?.computerKey : null,
+              cache: widget.cache,
+              computerKey: computer?.computerKey,
               onSynced: onSynced,
               onRunChangesChanged: presentation.onRunChangesChanged,
               onPreviewUrlsChanged: (urls) {
@@ -952,10 +1148,13 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
               openExternalUrl: widget.openExternalUrl,
               previewWebViewBuilder: widget.previewWebViewBuilder,
               liveShare:
-                  threadRef.isLocal &&
-                      widget.liveShare != null &&
+                  widget.liveShare != null &&
                       !widget.liveShare!.forNewThread &&
-                      widget.liveShare!.threadId == thread.id
+                      widget.liveShare!.threadId != null &&
+                      HostScopedId.parseWireThreadId(
+                            widget.liveShare!.threadId!,
+                          ) ==
+                          threadRef
                   ? widget.liveShare
                   : null,
               reading: (
@@ -986,6 +1185,7 @@ class WorkspaceView extends StatefulWidget {
     this.timeline,
     this.scopedTimeline,
     this.draft,
+    this.scopedDraft,
     this.loadingCache = false,
     this.offlineDraftAvailable = false,
     this.openReminder,
@@ -1005,7 +1205,11 @@ class WorkspaceView extends StatefulWidget {
     this.commandsForHost,
     this.multiHost,
     this.onOpenTerminal,
+    this.onOpenTerminalScoped,
+    this.canOpenTerminalOnHost,
     this.onOpenWorkbench,
+    this.onOpenWorkbenchScoped,
+    this.canOpenWorkbenchOnHost,
     this.onOpenSchedules,
     this.onOpenPlugins,
     this.onOpenAgents,
@@ -1044,8 +1248,22 @@ class WorkspaceView extends StatefulWidget {
   final MobileSidebarCommands? Function(String hostId)? commandsForHost;
   final void Function(BuildContext context, MobileThreadSummary thread)?
   onOpenTerminal;
+  final void Function(
+    BuildContext context,
+    HostScopedId threadRef,
+    MobileThreadSummary thread,
+  )?
+  onOpenTerminalScoped;
+  final bool Function(String hostId)? canOpenTerminalOnHost;
   final void Function(BuildContext context, MobileThreadSummary thread)?
   onOpenWorkbench;
+  final void Function(
+    BuildContext context,
+    HostScopedId threadRef,
+    MobileThreadSummary thread,
+  )?
+  onOpenWorkbenchScoped;
+  final bool Function(String hostId)? canOpenWorkbenchOnHost;
   final VoidCallback? onOpenSchedules;
   final VoidCallback? onOpenPlugins;
   final VoidCallback? onOpenAgents;
@@ -1118,6 +1336,15 @@ class WorkspaceView extends StatefulWidget {
     ValueChanged<String?> onProjectNameChanged,
   )?
   draft;
+  final Widget Function(
+    String? hostId,
+    String? projectId,
+    String? fallbackProjectId,
+    void Function(HostScopedId threadRef, MobileDraftReceipt receipt)
+    onAcceptedScoped,
+    ValueChanged<String?> onProjectNameChanged,
+  )?
+  scopedDraft;
   final VoidCallback onComputers;
   final ValueChanged<BuildContext>? onSwitchComputer;
   final VoidCallback? onSettings;
@@ -1136,6 +1363,7 @@ class _WorkspaceViewState extends State<WorkspaceView>
   HostScopedId? _selectedThreadRef;
   HostScopedId? _acceptedThreadRef;
   MobileThreadSummary? _acceptedThread;
+  String? _draftHostId;
   String? _draftProject;
   bool _draftOpen = false;
   bool _menuTargetOpen = false;
@@ -1342,6 +1570,7 @@ class _WorkspaceViewState extends State<WorkspaceView>
     _snapMenuClosed();
     if (request.openDraft) {
       _draftOpen = true;
+      _draftHostId = null;
       _draftProject = null;
       _syncedThreadRef = null;
       _runChanges = null;
@@ -1437,10 +1666,15 @@ class _WorkspaceViewState extends State<WorkspaceView>
   }
 
   void _openDraft(String? projectId) {
+    _openDraftOnHost(null, projectId);
+  }
+
+  void _openDraftOnHost(String? hostId, String? projectId) {
     setState(() {
       _reminderThreadRef = null;
       _reminderUnavailable = false;
       _draftOpen = true;
+      _draftHostId = hostId;
       _draftProject = projectId;
       _syncedThreadRef = null;
       _runChanges = null;
@@ -1448,23 +1682,24 @@ class _WorkspaceViewState extends State<WorkspaceView>
     if (_open) _menu(false);
   }
 
-  void _openDraftOnHost(String hostId, String? projectId) {
-    // Task 12 将完整透传远端目标主机给 NewThreadDraft，此处先安全打开草稿并保留 projectId。
-    _openDraft(hostId == localHostId ? projectId : null);
+  void _acceptDraft(MobileDraftReceipt receipt) {
+    _acceptDraftScoped(HostScopedId.local(receipt.threadId), receipt);
   }
 
-  void _acceptDraft(MobileDraftReceipt receipt) {
-    final ref = HostScopedId.local(receipt.threadId);
+  void _acceptDraftScoped(HostScopedId ref, MobileDraftReceipt receipt) {
     setState(() {
       _draftOpen = false;
+      _draftHostId = null;
+      _draftProject = null;
       _selectThreadRef(ref);
       // A receipt can arrive before the sidebar publishes the new thread.
       final exists =
           widget.multiHost?.findThread(ref) != null ||
-          widget.snapshot?.threads.any(
-                (thread) => thread.id == receipt.threadId,
-              ) ==
-              true;
+          (ref.isLocal &&
+              widget.snapshot?.threads.any(
+                    (thread) => thread.id == receipt.threadId,
+                  ) ==
+                  true);
       _acceptedThreadRef = exists ? null : ref;
       _acceptedThread = exists
           ? null
@@ -1813,15 +2048,10 @@ class _WorkspaceViewState extends State<WorkspaceView>
     final titleText = _draftOpen ? '新会话' : thread?.title ?? '会话';
     final canOpenThreadSheet =
         !_draftOpen && thread != null && threadRef != null;
-    final titleRow = Row(
+    final showHeaderHostBadge = _isMultiHost && !_draftOpen && host != null;
+    final titleLine = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (_isMultiHost && !_draftOpen && host != null) ...[
-          MobileStatusDot(
-            color: hostBadgeDisplayColor(host.badgeColor, brightness),
-          ),
-          const SizedBox(width: 6),
-        ],
         if (status == MobileThreadStatus.running) ...[
           Semantics(
             label: '生成中',
@@ -1838,9 +2068,9 @@ class _WorkspaceViewState extends State<WorkspaceView>
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.titleMedium?.copyWith(
-              fontSize: 16,
+              fontSize: showHeaderHostBadge ? 14.5 : 16,
               fontWeight: FontWeight.w500,
-              height: 1.45,
+              height: showHeaderHostBadge ? 1.2 : 1.45,
               leadingDistribution: TextLeadingDistribution.even,
             ),
           ),
@@ -1855,23 +2085,75 @@ class _WorkspaceViewState extends State<WorkspaceView>
         if (statusBadge != null) ...[const SizedBox(width: 6), statusBadge],
       ],
     );
+    final Widget titleContent = showHeaderHostBadge
+        ? Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              titleLine,
+              const SizedBox(height: 1),
+              Row(
+                key: const ValueKey('workspace-header-host-badge'),
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  MobileStatusDot(
+                    color: hostInteractive
+                        ? hostBadgeDisplayColor(host.badgeColor, brightness)
+                        : hostBadgeDisplayColor(
+                            host.badgeColor,
+                            brightness,
+                          ).withValues(alpha: 0.45),
+                  ),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      host.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w500,
+                        color: colors.muted,
+                        height: 1.2,
+                        leadingDistribution: TextLeadingDistribution.even,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          )
+        : titleLine;
 
     final showChanges = changes != null;
     final isLocalThread = threadRef == null || threadRef.isLocal;
+    final hasTerminalHandler =
+        widget.onOpenTerminalScoped != null ||
+        (isLocalThread && widget.onOpenTerminal != null);
+    final hostAllowsTerminal =
+        threadRef == null ||
+        (widget.canOpenTerminalOnHost?.call(threadRef.hostId) ?? true);
     final showTerminal =
         widget.online &&
         hostInteractive &&
-        isLocalThread &&
+        hostAllowsTerminal &&
         !_draftOpen &&
         thread != null &&
-        widget.onOpenTerminal != null;
+        hasTerminalHandler;
+    final hasWorkbenchHandler =
+        widget.onOpenWorkbenchScoped != null ||
+        (isLocalThread && widget.onOpenWorkbench != null);
+    final hostAllowsWorkbench =
+        threadRef == null ||
+        (widget.canOpenWorkbenchOnHost?.call(threadRef.hostId) ?? true);
     final showWorkbench =
         widget.online &&
         hostInteractive &&
-        isLocalThread &&
+        hostAllowsWorkbench &&
         !_draftOpen &&
         thread != null &&
-        widget.onOpenWorkbench != null;
+        hasWorkbenchHandler;
     final showRightAction = _draftOpen || canOpenDraft;
     final rightActionCount =
         (showChanges ? 1 : 0) +
@@ -1957,7 +2239,7 @@ class _WorkspaceViewState extends State<WorkspaceView>
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 13,
                                   ),
-                                  child: titleRow,
+                                  child: titleContent,
                                 ),
                               ),
                             ),
@@ -1967,7 +2249,7 @@ class _WorkspaceViewState extends State<WorkspaceView>
                           height: hit - visualInset * 2,
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 13),
-                            child: titleRow,
+                            child: titleContent,
                           ),
                         ),
                 ),
@@ -2041,8 +2323,18 @@ class _WorkspaceViewState extends State<WorkspaceView>
                               minimumSize: Size.square(hit - visualInset * 2),
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             ),
-                            onPressed: () =>
-                                widget.onOpenTerminal!(context, thread),
+                            onPressed: () {
+                              if (widget.onOpenTerminalScoped != null &&
+                                  threadRef != null) {
+                                widget.onOpenTerminalScoped!(
+                                  context,
+                                  threadRef,
+                                  thread,
+                                );
+                              } else {
+                                widget.onOpenTerminal!(context, thread);
+                              }
+                            },
                             color: colors.foreground,
                             icon: const WorkspaceIcon(
                               WorkspaceGlyph.terminal,
@@ -2061,8 +2353,18 @@ class _WorkspaceViewState extends State<WorkspaceView>
                               minimumSize: Size.square(hit - visualInset * 2),
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             ),
-                            onPressed: () =>
-                                widget.onOpenWorkbench!(context, thread),
+                            onPressed: () {
+                              if (widget.onOpenWorkbenchScoped != null &&
+                                  threadRef != null) {
+                                widget.onOpenWorkbenchScoped!(
+                                  context,
+                                  threadRef,
+                                  thread,
+                                );
+                              } else {
+                                widget.onOpenWorkbench!(context, thread);
+                              }
+                            },
                             color: colors.foreground,
                             icon: const WorkspaceIcon(
                               WorkspaceGlyph.folder,
@@ -2077,7 +2379,11 @@ class _WorkspaceViewState extends State<WorkspaceView>
                             tooltip: _draftOpen ? '返回会话' : '新会话',
                             padding: EdgeInsets.zero,
                             onPressed: _draftOpen
-                                ? () => setState(() => _draftOpen = false)
+                                ? () => setState(() {
+                                    _draftOpen = false;
+                                    _draftHostId = null;
+                                    _draftProject = null;
+                                  })
                                 : () => _openDraft(null),
                             color: colors.foreground,
                             icon: WorkspaceIcon(
@@ -2120,24 +2426,36 @@ class _WorkspaceViewState extends State<WorkspaceView>
     final hasAnyProjects =
         widget.snapshot?.projects.isNotEmpty == true ||
         widget.multiHost?.allProjectBindings.isNotEmpty == true;
+    final hasDraftBuilder = widget.scopedDraft != null || widget.draft != null;
     final canOpenDraft =
-        widget.draft != null &&
-        (hasAnyProjects || widget.offlineDraftAvailable);
+        hasDraftBuilder && (hasAnyProjects || widget.offlineDraftAvailable);
 
     final mainContent = Builder(
       builder: (context) {
         final topPadding = MediaQuery.paddingOf(context).top;
         const headerHeight = 54.0;
         final topInset = topPadding + headerHeight;
-        final body = _draftOpen && widget.draft != null
+        final body = _draftOpen && hasDraftBuilder
             ? KeyedSubtree(
-                key: ValueKey(('new-thread', _draftProject)),
-                child: widget.draft!(
-                  _draftProject,
-                  threadRef?.isLocal == true ? thread?.projectId : null,
-                  _acceptDraft,
-                  (_) {},
-                ),
+                key: ValueKey(('new-thread', _draftHostId, _draftProject)),
+                child: widget.scopedDraft != null
+                    ? widget.scopedDraft!(
+                        _draftHostId,
+                        _draftProject,
+                        threadRef != null &&
+                                (_draftHostId == null ||
+                                    _draftHostId == threadRef.hostId)
+                            ? thread?.projectId
+                            : null,
+                        _acceptDraftScoped,
+                        (_) {},
+                      )
+                    : widget.draft!(
+                        _draftProject,
+                        threadRef?.isLocal == true ? thread?.projectId : null,
+                        _acceptDraft,
+                        (_) {},
+                      ),
               )
             : _summary(resolved);
         return MobileChromeInsets(
@@ -2184,7 +2502,11 @@ class _WorkspaceViewState extends State<WorkspaceView>
         if (_open) {
           _menu(false);
         } else if (_draftOpen) {
-          setState(() => _draftOpen = false);
+          setState(() {
+            _draftOpen = false;
+            _draftHostId = null;
+            _draftProject = null;
+          });
         }
       },
       child: Scaffold(

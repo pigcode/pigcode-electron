@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:pigcode_client/pigcode_client.dart';
 
+import 'host_scoped_connection.dart';
 import 'host_scoped_id.dart';
 import 'mobile_secure_storage.dart';
 
@@ -20,18 +21,28 @@ class MobileCommandJournal<T extends JournalCommand> {
   MobileCommandJournal(
     MobileConnection connection,
     String threadId,
-    this.decode,
-  ) : _computerKey = connection.computer.computerKey,
-      _lease = ComputerStorageLease(connection.computer.computerKey),
-      _threadPrefix =
-          '${_computerPrefix(connection.computer.computerKey)}${connection.deviceId}.${base64Url.encode(utf8.encode(threadId))}.';
+    T Function(String slot, Map<String, dynamic> data) decode,
+  ) : this._(
+        connection,
+        HostScopedId(hostIdOfConnection(connection), threadId).storageKey,
+        decode,
+      );
 
   /// 按 [HostScopedId] 隔离跨主机命令日志；本地主机沿用既有纯 `threadId` 槽位保持兼容。
   MobileCommandJournal.scoped(
     MobileConnection connection,
     HostScopedId thread,
     T Function(String slot, Map<String, dynamic> data) decode,
-  ) : this(connection, thread.storageKey, decode);
+  ) : this._(connection, thread.storageKey, decode);
+
+  MobileCommandJournal._(
+    MobileConnection connection,
+    String storageKey,
+    this.decode,
+  ) : _computerKey = connection.computer.computerKey,
+      _lease = ComputerStorageLease(connection.computer.computerKey),
+      _threadPrefix =
+          '${_computerPrefix(connection.computer.computerKey)}${connection.deviceId}.${base64Url.encode(utf8.encode(storageKey))}.';
 
   static const _prefix = 'pigcode.mobile.command.v1.';
   final String _computerKey;

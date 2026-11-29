@@ -5,10 +5,15 @@ import 'package:uuid/uuid.dart';
 import 'attachments/attachment_cache.dart';
 import 'attachments/image_compressor.dart';
 import 'composer/composer_catalog.dart';
+import 'host_scoped_id.dart';
 import 'run_command_journal.dart';
 import 'local_drafts.dart';
 
-typedef ComposerTarget = (MobileConnection connection, String threadId);
+typedef ComposerTarget = ({
+  MobileConnection connection,
+  String hostId,
+  String threadId,
+});
 
 class RunCommandOutcome {
   const RunCommandOutcome(this.command, {this.receipt, this.recovered = false});
@@ -39,16 +44,20 @@ final runComposerProvider = AsyncNotifierProvider.autoDispose
 
 class RunComposerController extends AsyncNotifier<RunComposerState> {
   RunComposerController(this.target)
-    : _journal = RunCommandJournal(target.$1, target.$2);
+    : _journal = RunCommandJournal.scoped(
+        target.connection,
+        HostScopedId(target.hostId, target.threadId),
+      );
 
   final ComposerTarget target;
   final RunCommandJournal _journal;
-  late final ThreadDraftStorage _draft = ThreadDraftStorage(
-    target.$1.computer.computerKey,
-    target.$2,
+  HostScopedId get _threadRef => HostScopedId(target.hostId, target.threadId);
+  late final ThreadDraftStorage _draft = ThreadDraftStorage.scoped(
+    target.connection.computer.computerKey,
+    _threadRef,
     attachmentCache: ref.read(attachmentCacheProvider),
   );
-  MobileRunCommands get _api => target.$1.runCommands;
+  MobileRunCommands get _api => target.connection.runCommands;
 
   @override
   Future<RunComposerState> build() async {
@@ -94,14 +103,16 @@ class RunComposerController extends AsyncNotifier<RunComposerState> {
     bool clearDraftImmediately = false,
     void Function(PendingSend saved)? onReserved,
   }) {
-    final supported = connectionSupportsComposerControls(target.$1);
-    final supportsAttachments = connectionSupportsAttachments(target.$1);
+    final supported = connectionSupportsComposerControls(target.connection);
+    final supportsAttachments = connectionSupportsAttachments(
+      target.connection,
+    );
     final normalizedEffort = effort?.trim();
     return _submit(
       PendingSend(
         MobileStartRunParams(
           commandId: const Uuid().v4(),
-          threadId: target.$2,
+          threadId: target.threadId,
           text: text,
           effort:
               supported &&
@@ -158,7 +169,7 @@ class RunComposerController extends AsyncNotifier<RunComposerState> {
     PendingStop(
       MobileInterruptRunParams(
         commandId: const Uuid().v4(),
-        threadId: target.$2,
+        threadId: target.threadId,
         runId: runId,
       ),
     ),

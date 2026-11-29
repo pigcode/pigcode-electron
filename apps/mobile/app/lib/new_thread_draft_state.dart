@@ -9,12 +9,73 @@ import 'attachments/attachment_cache.dart';
 import 'attachments/draft_attachment.dart';
 import 'attachments/image_compressor.dart';
 import 'composer/composer_catalog.dart';
+import 'host_scoped_id.dart';
 import 'local_drafts.dart';
 import 'manage/manage_utils.dart';
 import 'mobile_secure_storage.dart';
+import 'multi_host_workspace.dart';
+
+/// 解析新建会话草稿的默认目标执行主机：
+/// 优先选用显式指定的 [initialHostId]（若可交互），其次 [defaultTargetHostId]（若可交互），
+/// 再次 [localHostId]（若可交互），最后回退到列表中首个可交互主机或 [localHostId]。
+String resolveInitialDraftHostId({
+  required List<MobileHostDescriptor> hosts,
+  String? initialHostId,
+  String? defaultTargetHostId,
+}) {
+  if (hosts.isEmpty) {
+    return (initialHostId != null && initialHostId.isNotEmpty)
+        ? initialHostId
+        : localHostId;
+  }
+
+  MobileHostDescriptor? find(String? id) {
+    if (id == null || id.isEmpty) return null;
+    for (final host in hosts) {
+      if (host.id == id) return host;
+    }
+    return null;
+  }
+
+  final explicit = find(initialHostId);
+  if (explicit != null && explicit.isInteractive) return explicit.id;
+
+  final preferredDefault = find(defaultTargetHostId);
+  if (preferredDefault != null && preferredDefault.isInteractive) {
+    return preferredDefault.id;
+  }
+
+  final local = find(localHostId);
+  if (local != null && local.isInteractive) return local.id;
+
+  for (final host in hosts) {
+    if (host.isInteractive) return host.id;
+  }
+
+  return explicit?.id ?? preferredDefault?.id ?? hosts.first.id;
+}
+
+List<DraftAttachmentRecord> _restageAttachmentsForHostSwitch(
+  List<DraftAttachmentRecord> records,
+) => List<DraftAttachmentRecord>.unmodifiable([
+  for (final item in records)
+    if (item.draftFileName != null)
+      DraftAttachmentRecord(
+        localId: item.localId,
+        fileName: item.fileName,
+        mimeType: item.mimeType,
+        sizeBytes: item.sizeBytes,
+        width: item.width,
+        height: item.height,
+        draftFileName: item.draftFileName,
+        remoteRef: null,
+        status: 'localOffline',
+      ),
+]);
 
 class NewThreadForm {
   const NewThreadForm({
+    this.hostId = localHostId,
     this.text = '',
     this.projectId,
     this.preferredProjectName,
@@ -29,6 +90,7 @@ class NewThreadForm {
     this.attachments = const [],
   });
 
+  final String hostId;
   final String text;
   final String? projectId;
   final String? preferredProjectName;
@@ -42,7 +104,22 @@ class NewThreadForm {
   final bool planMode;
   final List<DraftAttachmentRecord> attachments;
 
+  bool get hasSavedContent =>
+      text.isNotEmpty ||
+      attachments.isNotEmpty ||
+      projectId != null ||
+      preferredProjectName != null ||
+      worktree != null ||
+      worktreeId != null ||
+      instanceId != null ||
+      modelId != null ||
+      permissionMode != null ||
+      planMode;
+
   factory NewThreadForm.fromJson(Map<String, dynamic> json) => NewThreadForm(
+    hostId: (json['hostId'] as String?)?.isNotEmpty == true
+        ? json['hostId'] as String
+        : localHostId,
     text: json['text'] as String,
     projectId: json['projectId'] as String?,
     preferredProjectName: json['preferredProjectName'] as String?,
@@ -66,6 +143,7 @@ class NewThreadForm {
   );
 
   Map<String, Object?> toJson() => {
+    'hostId': hostId,
     'text': text,
     'projectId': projectId,
     if (preferredProjectName != null)
@@ -83,6 +161,7 @@ class NewThreadForm {
   };
 
   NewThreadForm copyWith({
+    String? hostId,
     String? text,
     String? projectId,
     MobileDraftWorktreeStart? worktree,
@@ -94,25 +173,32 @@ class NewThreadForm {
     MobileDraftPermission? permissionMode,
     bool? planMode,
     List<DraftAttachmentRecord>? attachments,
+    bool resetProject = false,
+    bool resetInstance = false,
     bool resetModel = false,
+    bool resetPermission = false,
     bool resetWorkspace = false,
     bool clearPreferredProject = false,
   }) => NewThreadForm(
+    hostId: hostId ?? this.hostId,
     text: text ?? this.text,
-    projectId: projectId ?? this.projectId,
+    projectId: resetProject ? null : (projectId ?? this.projectId),
     preferredProjectName: clearPreferredProject ? null : preferredProjectName,
     worktree: worktree ?? (resetWorkspace ? null : this.worktree),
     worktreeId: worktreeId ?? (resetWorkspace ? null : this.worktreeId),
-    instanceId: instanceId ?? this.instanceId,
+    instanceId: resetInstance ? null : (instanceId ?? this.instanceId),
     modelId: resetModel ? null : modelId ?? this.modelId,
-    instanceLabel: instanceLabel ?? this.instanceLabel,
+    instanceLabel: resetInstance ? null : (instanceLabel ?? this.instanceLabel),
     modelLabel: resetModel ? null : modelLabel ?? this.modelLabel,
-    permissionMode: permissionMode ?? this.permissionMode,
+    permissionMode: resetPermission
+        ? null
+        : (permissionMode ?? this.permissionMode),
     planMode: planMode ?? this.planMode,
     attachments: attachments ?? this.attachments,
   );
 
-  bool matches(MobileDraftCreateParams command) {
+  bool matches(MobileDraftCreateParams command, {String? commandHostId}) {
+    if (commandHostId != null && hostId != commandHostId) return false;
     final commandIds = command.attachmentIds ?? const <String>[];
     final formIds = [
       for (final item in attachments)
@@ -140,9 +226,17 @@ class NewThreadForm {
 }
 
 class _DraftRecord {
-  const _DraftRecord(this.form, this.pending);
+  const _DraftRecord(
+    this.form,
+    this.pending, {
+    this.pendingHostId,
+    this.hostExplicit = false,
+  });
+
   final NewThreadForm form;
   final MobileDraftCreateParams? pending;
+  final String? pendingHostId;
+  final bool hostExplicit;
 }
 
 /// One encrypted slot stores the editable draft and its outstanding command.
@@ -166,10 +260,20 @@ class NewThreadDraftStorage {
     if (raw == null) return const _DraftRecord(NewThreadForm(), null);
     final json = jsonDecode(raw) as Map<String, dynamic>;
     final pending = json['pending'] as Map<String, dynamic>?;
-    final form = json['form'] as Map<String, dynamic>?;
+    final formJson = json['form'] as Map<String, dynamic>?;
+    final form = formJson == null
+        ? const NewThreadForm()
+        : NewThreadForm.fromJson(formJson);
+    final pendingHostRaw = json['pendingHostId'] as String?;
     return _DraftRecord(
-      form == null ? const NewThreadForm() : NewThreadForm.fromJson(form),
+      form,
       pending == null ? null : MobileDraftCreateParams.fromJson(pending),
+      pendingHostId: pending == null
+          ? null
+          : (pendingHostRaw != null && pendingHostRaw.isNotEmpty
+                ? pendingHostRaw
+                : form.hostId),
+      hostExplicit: json['hostExplicit'] as bool? ?? false,
     );
   }
 
@@ -190,6 +294,8 @@ class NewThreadDraftStorage {
       return _DraftRecord(
         current.form.copyWith(attachments: List.unmodifiable(capped)),
         current.pending,
+        pendingHostId: current.pendingHostId,
+        hostExplicit: current.hostExplicit,
       );
     });
   }
@@ -205,22 +311,16 @@ class NewThreadDraftStorage {
             value: jsonEncode({
               'form': next.form.toJson(),
               'pending': next.pending?.toJson(),
+              if (next.pending != null && next.pendingHostId != null)
+                'pendingHostId': next.pendingHostId,
+              if (next.hostExplicit) 'hostExplicit': true,
             }),
           );
-          if (!identical(current.form, next.form)) {
+          if (!identical(current.form, next.form) ||
+              current.hostExplicit != next.hostExplicit) {
             await retainLocalDraft(
               _key,
-              hasDraft:
-                  next.form.text.isNotEmpty ||
-                  next.form.attachments.isNotEmpty ||
-                  next.form.projectId != null ||
-                  next.form.preferredProjectName != null ||
-                  next.form.worktree != null ||
-                  next.form.worktreeId != null ||
-                  next.form.instanceId != null ||
-                  next.form.modelId != null ||
-                  next.form.permissionMode != null ||
-                  next.form.planMode,
+              hasDraft: next.form.hasSavedContent || next.hostExplicit,
               attachmentCache: _attachmentCache,
             );
           }
@@ -257,10 +357,20 @@ class DraftHostTransfer {
   }
 }
 
-/// 项目入口只在新打开草稿时应用，重连时继续用存好的工作区。
+/// 项目与主机入口只在新打开草稿时应用，重连时继续用存好的工作区与目标主机。
 class DraftEntry {
-  DraftEntry(this._project, {this.transfer});
+  DraftEntry(
+    this._project, {
+    this.transfer,
+    this._hostId,
+    this.defaultHostId,
+    List<MobileHostDescriptor> hosts = const [],
+  }) : hosts = List<MobileHostDescriptor>.unmodifiable(hosts);
+
   String? _project;
+  String? _hostId;
+  final String? defaultHostId;
+  final List<MobileHostDescriptor> hosts;
   final DraftHostTransfer? transfer;
 
   String? takeProject() {
@@ -268,13 +378,21 @@ class DraftEntry {
     _project = null;
     return project;
   }
+
+  String? takeHostId() {
+    final hostId = _hostId;
+    _hostId = null;
+    return hostId;
+  }
 }
 
 class NewThreadDraftState {
   const NewThreadDraftState({
     required this.form,
     this.pending,
+    this.pendingHostId,
     this.receipt,
+    this.receiptThreadRef,
     this.working = false,
     this.notice,
     this.selectionUnavailable = false,
@@ -282,7 +400,9 @@ class NewThreadDraftState {
 
   final NewThreadForm form;
   final MobileDraftCreateParams? pending;
+  final String? pendingHostId;
   final MobileDraftReceipt? receipt;
+  final HostScopedId? receiptThreadRef;
   final bool working;
   final String? notice;
   final bool selectionUnavailable;
@@ -302,14 +422,29 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
     target.deviceId,
     attachmentCache: ref.read(attachmentCacheProvider),
   );
-  MobileDraftCommands get _api => target.connection!.drafts;
+
+  MobileConnection? _connectionForHost(String hostId) {
+    final connection = target.connection;
+    if (connection == null) return null;
+    if (hostId == localHostId) return connection;
+    final scope = hostScopeFor(connection, hostId);
+    if (scope == null) return null;
+    return HostScopedConnection(parent: connection, scope: scope);
+  }
 
   @override
   Future<NewThreadDraftState> build() async {
     final preferredProject = target.entry.takeProject();
+    final requestedHostId = target.entry.takeHostId();
     final transfer = target.entry.transfer?.take();
+    final defaultHostId = resolveInitialDraftHostId(
+      hosts: target.entry.hosts,
+      initialHostId: requestedHostId,
+      defaultTargetHostId: target.entry.defaultHostId,
+    );
     var keptExisting = false;
-    final draft = preferredProject == null && transfer == null
+    final draft =
+        preferredProject == null && requestedHostId == null && transfer == null
         ? await _store._load()
         : await _store._update((current) {
             if (transfer != null) {
@@ -320,6 +455,7 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
               if (keptExisting) return current;
               return _DraftRecord(
                 NewThreadForm(
+                  hostId: defaultHostId,
                   text: transfer.text,
                   preferredProjectName: transfer.projectName,
                 ),
@@ -327,38 +463,112 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
               );
             }
             if (current.pending != null) return current;
+            final nextHostId = requestedHostId != null
+                ? defaultHostId
+                : (current.hostExplicit || current.form.hasSavedContent)
+                ? current.form.hostId
+                : defaultHostId;
+            final effectiveProject =
+                (requestedHostId != null && nextHostId == requestedHostId) ||
+                    (requestedHostId == null && nextHostId == localHostId)
+                ? preferredProject
+                : null;
+            if (nextHostId != current.form.hostId) {
+              return _DraftRecord(
+                NewThreadForm(
+                  hostId: nextHostId,
+                  text: current.form.text,
+                  projectId: effectiveProject,
+                  attachments: _restageAttachmentsForHostSwitch(
+                    current.form.attachments,
+                  ),
+                ),
+                null,
+                hostExplicit: requestedHostId != null,
+              );
+            }
+            if (effectiveProject == null) {
+              return _DraftRecord(
+                current.form,
+                null,
+                hostExplicit: current.hostExplicit || requestedHostId != null,
+              );
+            }
             return _DraftRecord(
               current.form.copyWith(
-                projectId: preferredProject,
+                hostId: nextHostId,
+                projectId: effectiveProject,
                 clearPreferredProject: true,
-                resetWorkspace: current.form.projectId != preferredProject,
+                resetWorkspace: current.form.projectId != effectiveProject,
               ),
               null,
+              hostExplicit: current.hostExplicit || requestedHostId != null,
             );
           });
+
+    var effectiveForm = draft.form;
+    if (draft.pending == null) {
+      final hostRemoved =
+          target.entry.hosts.isNotEmpty &&
+          !target.entry.hosts.any((h) => h.id == effectiveForm.hostId);
+      if (hostRemoved) {
+        effectiveForm = NewThreadForm(
+          hostId: defaultHostId,
+          text: effectiveForm.text,
+          attachments: _restageAttachmentsForHostSwitch(
+            effectiveForm.attachments,
+          ),
+        );
+      } else if (!draft.hostExplicit &&
+          !effectiveForm.hasSavedContent &&
+          effectiveForm.hostId != defaultHostId) {
+        effectiveForm = effectiveForm.copyWith(hostId: defaultHostId);
+      }
+    }
+
     final command = draft.pending;
-    if (command != null && target.connection != null && ref.mounted) {
-      try {
-        final receipt = await _api.receipt(command.commandId);
-        if (receipt != null && ref.mounted) {
-          final resolved = await _saveReceipt(command, receipt);
-          return NewThreadDraftState(
-            form: resolved.form,
-            pending: resolved.pending,
-            receipt: resolved.pending == null ? receipt : null,
-          );
+    final commandHostId = command == null
+        ? null
+        : (draft.pendingHostId ?? effectiveForm.hostId);
+    final commandHostInteractive =
+        commandHostId != null &&
+        (target.entry.hosts.isEmpty ||
+            target.entry.hosts.any(
+              (host) => host.id == commandHostId && host.isInteractive,
+            ));
+    if (command != null &&
+        commandHostId != null &&
+        commandHostInteractive &&
+        ref.mounted) {
+      final hostConn = _connectionForHost(commandHostId);
+      if (hostConn != null) {
+        try {
+          final receipt = await hostConn.drafts.receipt(command.commandId);
+          if (receipt != null && ref.mounted) {
+            final resolved = await _saveReceipt(command, receipt);
+            return NewThreadDraftState(
+              form: resolved.form,
+              pending: resolved.pending,
+              pendingHostId: resolved.pendingHostId,
+              receipt: resolved.pending == null ? receipt : null,
+              receiptThreadRef: resolved.pending == null
+                  ? HostScopedId(commandHostId, receipt.threadId)
+                  : null,
+            );
+          }
+        } on MobileRpcFailure catch (error) {
+          if (error.problem.code == 'RESOURCE_NOT_AVAILABLE' && ref.mounted) {
+            return _inaccessible(command);
+          }
+        } catch (_) {
+          // Preserve the original command for another lookup.
         }
-      } on MobileRpcFailure catch (error) {
-        if (error.problem.code == 'RESOURCE_NOT_AVAILABLE' && ref.mounted) {
-          return _inaccessible(command);
-        }
-      } catch (_) {
-        // Preserve the original command for another lookup.
       }
     }
     return NewThreadDraftState(
-      form: draft.form,
+      form: effectiveForm,
       pending: command,
+      pendingHostId: commandHostId,
       notice: keptExisting
           ? '此主机已有草稿，切换前的内容已保存在原主机。'
           : transfer?.hasAttachments == true
@@ -367,19 +577,70 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
     );
   }
 
+  /// 切换草稿的目标执行主机：清空旧主机专属选择，保留输入文本与本地附件副本并落盘。
+  /// 仅当实际切换了目标主机时返回 `true`；若处于发送中、存在待确认命令或目标主机未变化则返回 `false`。
+  Future<bool> selectHost(String hostId) async {
+    if (!ref.mounted || hostId.isEmpty) return false;
+    final current = state.value;
+    if (current == null ||
+        current.working ||
+        current.pending != null ||
+        current.form.hostId == hostId) {
+      return false;
+    }
+    final nextForm = NewThreadForm(
+      hostId: hostId,
+      text: current.form.text,
+      attachments: _restageAttachmentsForHostSwitch(current.form.attachments),
+    );
+    state = AsyncData(
+      NewThreadDraftState(
+        form: nextForm,
+        pending: current.pending,
+        pendingHostId: current.pendingHostId,
+      ),
+    );
+    try {
+      await _store._update(
+        (draft) => _DraftRecord(
+          nextForm,
+          draft.pending,
+          pendingHostId: draft.pendingHostId,
+          hostExplicit: true,
+        ),
+      );
+    } catch (_) {
+      if (ref.mounted && identical(state.value?.form, nextForm)) {
+        _notice('暂时无法保存草稿。');
+      }
+    }
+    return true;
+  }
+
   void edit(NewThreadForm form) {
     if (!ref.mounted) return;
     final current = state.value;
     if (current == null || current.working) return;
     state = AsyncData(
-      NewThreadDraftState(form: form, pending: current.pending),
+      NewThreadDraftState(
+        form: form,
+        pending: current.pending,
+        pendingHostId: current.pendingHostId,
+      ),
     );
     unawaited(_saveEdit(form));
   }
 
   Future<void> _saveEdit(NewThreadForm form) async {
     try {
-      await _store._update((draft) => _DraftRecord(form, draft.pending));
+      await _store._update(
+        (draft) => _DraftRecord(
+          form,
+          draft.pending,
+          pendingHostId: draft.pendingHostId,
+          hostExplicit: draft.hostExplicit || form.hostId != draft.form.hostId,
+        ),
+      );
     } catch (_) {
       if (ref.mounted && identical(state.value?.form, form)) {
         _notice('暂时无法保存草稿。');
@@ -396,18 +657,15 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
     List<MobileThreadReference>? references,
     List<String>? attachmentIds,
   }) async {
-    if (target.connection == null ||
-        state.value?.pending != null ||
-        !_begin()) {
+    final hostConn = _connectionForHost(form.hostId);
+    if (hostConn == null || state.value?.pending != null || !_begin()) {
       return;
     }
     try {
-      final supported = connectionSupportsComposerControls(target.connection);
-      final supportsAttachments = connectionSupportsAttachments(
-        target.connection,
-      );
+      final supported = connectionSupportsComposerControls(hostConn);
+      final supportsAttachments = connectionSupportsAttachments(hostConn);
       if ((form.worktree != null || form.worktreeId != null) &&
-          !connectionSupportsProjectWorktrees(target.connection)) {
+          !connectionSupportsProjectWorktrees(hostConn)) {
         _notice('当前主机暂不支持选择 worktree，请切换到项目文件夹。');
         return;
       }
@@ -440,18 +698,30 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
             : null,
       );
       final retained = await _store._update(
-        (draft) => draft.pending == null ? _DraftRecord(form, command) : draft,
+        (draft) => draft.pending == null
+            ? _DraftRecord(
+                form,
+                command,
+                pendingHostId: form.hostId,
+                hostExplicit: true,
+              )
+            : draft,
       );
       if (!ref.mounted) return;
       state = AsyncData(
         NewThreadDraftState(
           form: retained.form,
           pending: retained.pending,
+          pendingHostId: retained.pendingHostId,
           working: true,
         ),
       );
       if (retained.pending?.commandId == command.commandId) {
-        await _transmit(command);
+        await _transmit(
+          command,
+          hostId: retained.pendingHostId ?? form.hostId,
+          hostConn: hostConn,
+        );
       }
     } catch (_) {
       _notice('首发操作未能保存或确认。');
@@ -461,14 +731,18 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
   }
 
   Future<void> check({bool retry = false}) async {
-    final command = state.value?.pending;
-    if (target.connection == null || command == null || !_begin()) return;
+    final current = state.value;
+    final command = current?.pending;
+    if (command == null) return;
+    final commandHostId = current!.pendingHostId ?? current.form.hostId;
+    final hostConn = _connectionForHost(commandHostId);
+    if (hostConn == null || !_begin()) return;
     try {
-      final receipt = await _api.receipt(command.commandId);
+      final receipt = await hostConn.drafts.receipt(command.commandId);
       if (receipt != null) {
-        await _accept(command, receipt);
+        await _accept(command, receipt, hostId: commandHostId);
       } else if (retry) {
-        await _transmit(command);
+        await _transmit(command, hostId: commandHostId, hostConn: hostConn);
       }
     } on MobileRpcFailure catch (error) {
       if (error.problem.code == 'RESOURCE_NOT_AVAILABLE' && ref.mounted) {
@@ -483,9 +757,17 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
     }
   }
 
-  Future<void> _transmit(MobileDraftCreateParams command) async {
+  Future<void> _transmit(
+    MobileDraftCreateParams command, {
+    required String hostId,
+    required MobileConnection hostConn,
+  }) async {
     try {
-      await _accept(command, await _api.create(command));
+      await _accept(
+        command,
+        await hostConn.drafts.create(command),
+        hostId: hostId,
+      );
     } on MobileRpcFailure catch (error) {
       if (error.problem.code == 'RESOURCE_NOT_AVAILABLE' && ref.mounted) {
         await _showInaccessible(command);
@@ -494,7 +776,7 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
       } else {
         final draft = await _store._update(
           (draft) => draft.pending?.commandId == command.commandId
-              ? _DraftRecord(draft.form, null)
+              ? _DraftRecord(draft.form, null, hostExplicit: draft.hostExplicit)
               : draft,
         );
         if (ref.mounted) {
@@ -502,6 +784,7 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
             NewThreadDraftState(
               form: draft.form,
               pending: draft.pending,
+              pendingHostId: draft.pendingHostId,
               notice: error.problem.message,
               selectionUnavailable:
                   error.problem.code == 'DRAFT_SELECTION_UNAVAILABLE',
@@ -531,10 +814,17 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
       if (!ref.mounted || draft.pending?.commandId != command.commandId) {
         return draft;
       }
-      final matched = draft.form.matches(command);
+      final matched = draft.form.matches(
+        command,
+        commandHostId: draft.pendingHostId,
+      );
       if (matched) removedAttachments = draft.form.attachments;
       final form = matched ? const NewThreadForm() : draft.form;
-      return _DraftRecord(form, null);
+      return _DraftRecord(
+        form,
+        null,
+        hostExplicit: matched ? false : draft.hostExplicit,
+      );
     });
     if (removedAttachments.isNotEmpty) {
       final cache = ref.read(attachmentCacheProvider);
@@ -554,6 +844,7 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
     return NewThreadDraftState(
       form: draft.form,
       pending: draft.pending,
+      pendingHostId: draft.pendingHostId,
       notice: '首发已受理，原会话暂不可访问。',
     );
   }
@@ -569,8 +860,9 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
 
   Future<void> _accept(
     MobileDraftCreateParams command,
-    MobileDraftReceipt receipt,
-  ) async {
+    MobileDraftReceipt receipt, {
+    required String hostId,
+  }) async {
     if (!ref.mounted) return;
     final draft = await _saveReceipt(command, receipt);
     if (ref.mounted) {
@@ -578,7 +870,11 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
         NewThreadDraftState(
           form: draft.form,
           pending: draft.pending,
+          pendingHostId: draft.pendingHostId,
           receipt: draft.pending == null ? receipt : null,
+          receiptThreadRef: draft.pending == null
+              ? HostScopedId(hostId, receipt.threadId)
+              : null,
         ),
       );
     }
@@ -591,6 +887,7 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
       NewThreadDraftState(
         form: current.form,
         pending: current.pending,
+        pendingHostId: current.pendingHostId,
         working: true,
       ),
     );
@@ -605,6 +902,7 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
       NewThreadDraftState(
         form: current!.form,
         pending: current.pending,
+        pendingHostId: current.pendingHostId,
         notice: current.notice,
       ),
     );
@@ -617,6 +915,7 @@ class NewThreadDraftController extends AsyncNotifier<NewThreadDraftState> {
       NewThreadDraftState(
         form: current.form,
         pending: current.pending,
+        pendingHostId: current.pendingHostId,
         working: current.working,
         notice: notice,
       ),
