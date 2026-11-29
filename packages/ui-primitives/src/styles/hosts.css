@@ -48,9 +48,6 @@
   line-height: var(--lh-2xs);
   white-space: nowrap;
 }
-.sess.is-active .host-chip {
-  background: var(--field);
-}
 .host-chip[data-offline] {
   opacity: 0.55;
 }

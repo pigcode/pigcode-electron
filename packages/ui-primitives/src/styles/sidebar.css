@@ -242,21 +242,12 @@
   background: none;
   color: var(--fg);
 }
-/* Orca 风格双层工作区会话卡：左列状态轨道对齐标题行，第一行全宽标题 + 时间，第二行主机胶囊 + Agent 元信息 */
+/* 工作区双层会话行：沿用 list-rows.css 统一的静谧半透明选中底色（无阴影、无字重跳变），左列状态点对齐标题行，第二行平铺主机、worktree 与 Agent */
 .sess {
   align-items: flex-start;
   gap: var(--space-3);
   padding: var(--space-3) var(--space-4);
   border-radius: var(--r-block);
-}
-.sess.is-active {
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-raised);
-}
-.sess.is-active:focus-visible {
-  box-shadow:
-    inset 0 0 0 1px var(--border-focus),
-    var(--shadow-raised);
 }
 .sess-lane {
   height: var(--lh-md);
@@ -265,11 +256,18 @@
   width: var(--icon-md);
   height: var(--icon-md);
 }
+.sess .status-dot[data-tone="idle"] {
+  opacity: 0.42;
+}
+.sess:hover .status-dot[data-tone="idle"],
+.sess.is-active .status-dot[data-tone="idle"] {
+  opacity: 0.65;
+}
 .sess-body {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: var(--space-1);
   min-width: 0;
 }
 .sess-head {
@@ -279,7 +277,7 @@
   min-width: 0;
   height: var(--lh-md);
 }
-/* 长标题在右侧渐隐，而不是用省略号截断；已读空闲会话略降字重与对比（参照 Orca dimWhenRead），让活跃/未读/运行中脱颖而出 */
+/* 长标题在右侧渐隐；全状态保持常规字重（400），仅用墨色深浅区分选中/活跃与已读空闲，避免悬停与切换时字重跳动 */
 .list-row-title.sess-title {
   overflow: hidden;
   white-space: nowrap;
@@ -297,12 +295,10 @@
 .sess[data-status="waiting-approval"] .sess-title,
 .sess[data-status="failed"] .sess-title {
   color: var(--fg);
-  font-weight: 500;
 }
 /* 已归档的会话淡一档，正在看的那一行照常 */
 .sess[data-archived]:not(.is-active) .sess-title {
   color: var(--muted);
-  font-weight: 400;
 }
 .sess time {
   flex: none;
@@ -311,11 +307,11 @@
   line-height: var(--lh-2xs);
   font-variant-numeric: tabular-nums;
 }
-/* 第二行元信息轨道：主机胶囊 + Agent 标识 +（非项目分组时的）项目名 */
+/* 第二行元信息轨道：去框化的静谧主机标识 + worktree 分支 + Agent +（非项目分组时的）项目名 */
 .sess-meta {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-4);
   min-width: 0;
   color: var(--muted);
   font-size: var(--fs-2xs);
@@ -323,6 +319,18 @@
 }
 .sess-meta > .host-chip {
   flex: none;
+  gap: var(--space-2);
+  height: auto;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--muted);
+  font-weight: 400;
+}
+.sess:hover .sess-meta > .host-chip,
+.sess.is-active .sess-meta > .host-chip {
+  color: var(--fg-2);
 }
 /* 绑定独立 Git worktree 时的分支标识，参照 Orca 卡片第二行 */
 .sess-worktree {
@@ -377,9 +385,9 @@
 .row-menu-area {
   display: block;
 }
-/* 按住 ⌘/Ctrl 时，前九个会话右侧的数字快捷键；选中卡片为浅亮面，键帽用次级底色拉开层次 */
+/* 按住 ⌘/Ctrl 时，前九个会话右侧的数字快捷键；选中行底色为静谧灰底，键帽提亮保持清晰 */
 .sess.is-active .sess-kbd {
-  background: var(--field);
+  background: var(--surface-raised);
 }
 /* 重命名时标题换成输入框，状态点或文件夹图标留在原位；聚焦的描边画成内阴影，和别的输入框一样 */
 .is-editing > .list-row-title {
