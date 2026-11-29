@@ -46,6 +46,7 @@ export const mobileFeatures = [
   "schedules.manage",
   "plugins.manage",
   "computer.summary",
+  "hosts.proxy",
 ] as const
 export const publicKeySchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/)
 

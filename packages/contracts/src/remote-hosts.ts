@@ -91,6 +91,7 @@ export const desktopWelcomeSchema = z.object({
   hostName: z.string().min(1),
   runtime: hostRuntimeKindSchema.optional(),
   lanAddresses: z.array(z.string()).optional(),
+  features: z.array(z.string().max(80)).max(32).optional(),
 })
 
 export type DesktopWelcome = z.infer<typeof desktopWelcomeSchema>
@@ -113,6 +114,7 @@ export const remoteHostsFileSchema = z.object({
   version: z.literal(1).default(1),
   clientKeySealed: z.string().min(1).optional(),
   defaultTargetHostId: z.string().min(1).default(HOST_LOCAL_ID),
+  localBadgeColor: hostBadgeColorSchema.default("blue"),
   hosts: z.array(storedRemoteHostSchema).default([]),
 })
 

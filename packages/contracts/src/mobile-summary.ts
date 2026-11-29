@@ -3,6 +3,7 @@ import { z } from "zod"
 import { pendingRequestSchema, threadStatusSchema } from "./domain"
 import { computerIdSchema } from "./mobile"
 import { mobileSidebarLabelLimit } from "./mobile-sidebar"
+import { hostBadgeColorSchema } from "./remote-hosts"
 
 export const mobileSummaryMethods = {
   summary: "mobile.summary",
@@ -38,6 +39,9 @@ export const mobileSummaryItemSchema = z.strictObject({
   unread: z.boolean(),
   pinned: z.boolean(),
   agentName: displayLabel.optional(),
+  hostId: z.string().min(1).max(64).optional(),
+  hostName: z.string().min(1).max(80).optional(),
+  badgeColor: hostBadgeColorSchema.optional(),
 })
 
 export const mobileComputerSummaryResultSchema = z.strictObject({
@@ -49,8 +53,7 @@ export const mobileComputerSummaryResultSchema = z.strictObject({
   truncated: z.boolean(),
 })
 
-export type MobileSummaryMethod =
-  (typeof mobileSummaryMethods)[keyof typeof mobileSummaryMethods]
+export type MobileSummaryMethod = (typeof mobileSummaryMethods)[keyof typeof mobileSummaryMethods]
 export type MobileSummaryParams = z.infer<typeof mobileSummaryParamsSchema>
 export type MobileSummaryCounts = z.infer<typeof mobileSummaryCountsSchema>
 export type MobileSummaryItem = z.infer<typeof mobileSummaryItemSchema>

@@ -40,5 +40,6 @@ export * from "./mobile-agents"
 export * from "./mobile-schedules"
 export * from "./mobile-plugins"
 export * from "./mobile-summary"
+export * from "./mobile-hosts"
 
 export * from "./queued-messages"

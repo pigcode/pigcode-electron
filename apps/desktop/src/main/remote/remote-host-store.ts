@@ -34,6 +34,7 @@ function emptyFile(): RemoteHostsFile {
   return {
     version: 1,
     defaultTargetHostId: HOST_LOCAL_ID,
+    localBadgeColor: "blue",
     hosts: [],
   }
 }
