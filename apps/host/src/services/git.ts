@@ -307,6 +307,82 @@ async function affectedPaths(cwd: string, commitSha: string): Promise<string[]> 
   return [...paths]
 }
 
+/** 运行 git 并等待进程树完全退出；signal 中止时会先终止整个进程树再返回，避免 Windows 残留句柄锁目录。 */
+export async function execGitProcess(
+  cwd: string,
+  args: string[],
+  options: {
+    env?: NodeJS.ProcessEnv | undefined
+    maxBuffer?: number | undefined
+    signal?: AbortSignal | undefined
+  } = {},
+): Promise<string> {
+  const { signal } = options
+  signal?.throwIfAborted()
+  const limit = options.maxBuffer ?? MAX_BUFFER
+  const child = spawn("git", args, {
+    ...PROCESS_TREE_SPAWN_OPTIONS,
+    cwd,
+    env: { ...GIT_ENV, ...options.env },
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  const tree = ownProcessTree(child)
+  let stopped: Promise<void> | undefined
+  const abort = () => {
+    stopped ??= tree.terminate({ graceMs: 250 })
+  }
+  signal?.addEventListener("abort", abort, { once: true })
+  try {
+    return await new Promise<string>((resolve, reject) => {
+      let stdout = ""
+      let stderr = ""
+      let outBytes = 0
+      let overflow = false
+      let settled = false
+      const finish = (error: unknown) => {
+        if (settled) return
+        settled = true
+        if (error) reject(error)
+        else resolve(stdout)
+      }
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        if (overflow) return
+        outBytes += Buffer.byteLength(chunk)
+        if (outBytes > limit) {
+          overflow = true
+          abort()
+          return
+        }
+        stdout += chunk
+      })
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr = (stderr + chunk).slice(-16_384)
+      })
+      child.once("error", finish)
+      child.once("close", (code) => {
+        if (overflow) {
+          finish(new Error("git stdout maxBuffer exceeded"))
+        } else if (signal?.aborted) {
+          finish(signal.reason ?? new Error("git aborted"))
+        } else if (code === 0) {
+          finish(null)
+        } else {
+          finish(
+            Object.assign(new Error(stderr.trim() || `git command failed in ${cwd}`), {
+              code,
+              stderr,
+            }),
+          )
+        }
+      })
+      if (signal?.aborted) abort()
+    })
+  } finally {
+    signal?.removeEventListener("abort", abort)
+    await stopped
+  }
+}
+
 /** 运行 git；exit 1 等预期失败在调用侧用 runGitOrNull 处理。 */
 async function runGit(
   cwd: string,
@@ -315,13 +391,7 @@ async function runGit(
   signal?: AbortSignal,
 ): Promise<string> {
   try {
-    const { stdout } = await exec("git", args, {
-      cwd,
-      maxBuffer: MAX_BUFFER,
-      env: { ...GIT_ENV, ...env },
-      ...(signal ? { signal } : {}),
-    })
-    return stdout
+    return await execGitProcess(cwd, args, { env, maxBuffer: MAX_BUFFER, signal })
   } catch (error) {
     throw normalizeGitError(error, cwd)
   }

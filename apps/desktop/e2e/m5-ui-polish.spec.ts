@@ -80,6 +80,7 @@ test("polished shell: auto title, command palette and shortcuts", async () => {
 
     await page.locator(".window-controls").getByRole("button", { name: "搜索" }).click()
     await expect(page.locator(".palette")).toBeVisible()
+    await expect(page.locator(".palette input")).toBeFocused()
     await page.keyboard.press("Escape")
     await expect(page.locator(".palette")).toBeHidden()
 

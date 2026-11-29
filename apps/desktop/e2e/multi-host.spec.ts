@@ -127,17 +127,8 @@ function initProject(root: string, branch: string) {
     execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim()
   git("init", "-qb", branch)
   git("add", ".")
-  git(
-    "-c",
-    "user.name=Pigcode E2E",
-    "-c",
-    "user.email=e2e@example.invalid",
-    "-c",
-    "commit.gpgsign=false",
-    "commit",
-    "-qm",
-    "init",
-  )
+  const commitArgs = ["-c", "user.name=Pigcode E2E", "-c", "user.email=e2e@example.invalid"]
+  git(...commitArgs, "-c", "commit.gpgsign=false", "commit", "-qm", "init")
   return git
 }
 
@@ -338,8 +329,11 @@ test("connects desktop to real headless host end-to-end across Orca workspace an
     const startingPoint = manager.getByRole("combobox", { name: /worktree 从哪个分支开始/ })
     await expect(startingPoint).toHaveCSS("height", "28px")
     await startingPoint.press("Enter")
-    await expect(page.getByRole("listbox")).toBeVisible()
+    const startingPointList = page.getByRole("listbox")
+    await expect(startingPointList).toBeVisible()
+    await expect(startingPointList.getByRole("option", { selected: true })).toBeFocused()
     await page.keyboard.press("End")
+    await expect(startingPointList.getByRole("option", { name: "worktree-base" })).toBeFocused()
     await page.keyboard.press("Enter")
     await expect(startingPoint).toHaveText("worktree-base")
     const branchName = manager.getByRole("textbox", { name: "新分支名（可选）" })

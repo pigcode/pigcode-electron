@@ -1,5 +1,5 @@
 /** 命令面板：命令来自 Command 扩展点，后面接会话切换与项目。 */
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { HostSummary, Project, Thread } from "@pigcode/contracts"
 import { contributionText, useContributions } from "@pigcode/client-runtime"
 import { EmptyState, ListRow, SearchField, formatShortcut, useLocale } from "@pigcode/ui-primitives"
@@ -39,7 +39,15 @@ export function CommandPalette(props: CommandPaletteProps) {
   const commands = useContributions("command")
   const [query, setQuery] = useState("")
   const [active, setActive] = useState(0)
+  const [wasOpen, setWasOpen] = useState(props.open)
   const inputRef = useRef<HTMLInputElement>(null)
+  if (props.open !== wasOpen) {
+    setWasOpen(props.open)
+    if (props.open) {
+      setQuery("")
+      setActive(0)
+    }
+  }
 
   // available() 在每次打开面板时重新判断：它可能依赖注册表以外的状态（例如开发服务器有没有启动）。
   const actions = useMemo<PaletteItem[]>(
@@ -98,43 +106,52 @@ export function CommandPalette(props: CommandPaletteProps) {
     : items
   const current = visible[Math.min(active, Math.max(0, visible.length - 1))]
 
-  useEffect(() => {
-    if (!props.open) return
-    setQuery("")
-    setActive(0)
-    const timer = window.setTimeout(() => inputRef.current?.focus(), 0)
-    return () => window.clearTimeout(timer)
-  }, [props.open])
+  const keyStateRef = useRef({
+    onClose: props.onClose,
+    current,
+    visibleLength: visible.length,
+  })
+  keyStateRef.current = {
+    onClose: props.onClose,
+    current,
+    visibleLength: visible.length,
+  }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!props.open) return
+    inputRef.current?.focus()
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 0)
     function onKeyDown(event: KeyboardEvent): void {
+      const { onClose, current: selected, visibleLength } = keyStateRef.current
       if (event.key === "Escape") {
         event.preventDefault()
-        props.onClose()
+        onClose()
         return
       }
       if (event.key === "ArrowDown") {
         event.preventDefault()
-        setActive((value) => (visible.length === 0 ? 0 : (value + 1) % visible.length))
+        setActive((value) => (visibleLength === 0 ? 0 : (value + 1) % visibleLength))
         return
       }
       if (event.key === "ArrowUp") {
         event.preventDefault()
         setActive((value) =>
-          visible.length === 0 ? 0 : (value - 1 + visible.length) % visible.length,
+          visibleLength === 0 ? 0 : (value - 1 + visibleLength) % visibleLength,
         )
         return
       }
-      if (event.key === "Enter" && current) {
+      if (event.key === "Enter" && selected) {
         event.preventDefault()
-        current.run()
-        props.onClose()
+        selected.run()
+        onClose()
       }
     }
     window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [props.open, props.onClose, current, visible.length])
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener("keydown", onKeyDown)
+    }
+  }, [props.open])
 
   if (!props.open) return null
 

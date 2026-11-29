@@ -2,7 +2,12 @@
 import type { Context } from "cordis"
 import type { ThreadEvent } from "@pigcode/contracts"
 import { randomUUID } from "node:crypto"
-import { checkpointWorkspace, readCheckpointPaths, workspaceRange, type CheckpointWorkspace } from "./checkpoint-diff"
+import {
+  checkpointWorkspace,
+  readCheckpointPaths,
+  workspaceRange,
+  type CheckpointWorkspace,
+} from "./checkpoint-diff"
 import { capture } from "./git"
 import { threadCwd } from "./worktrees"
 
@@ -118,6 +123,14 @@ async function untilAbort<T>(task: Promise<T>, signal: AbortSignal): Promise<T> 
 export const apply: CheckpointsPlugin = (ctx) => {
   const queues = new Map<string, Promise<void>>()
   const active = new Map<string, TrackedRun>()
+  const disposed = new AbortController()
+  const inflight = new Set<Promise<unknown>>()
+
+  function track<T>(task: Promise<T>): Promise<T> {
+    inflight.add(task)
+    void task.finally(() => inflight.delete(task))
+    return task
+  }
 
   /** 把任务排到队尾；调用方决定是否等待结果。 */
   function serialize<T>(key: string, task: () => Promise<T>): Promise<T> {
@@ -134,10 +147,12 @@ export const apply: CheckpointsPlugin = (ctx) => {
   }
 
   function runSnapshots(threadId: string, runId: string): RunSnapshots {
-    const rows = ctx.storage.db.prepare(
-      `SELECT id, phase, commit_sha, created_at FROM checkpoints WHERE thread_id = ? AND run_id = ?
+    const rows = ctx.storage.db
+      .prepare(
+        `SELECT id, phase, commit_sha, created_at FROM checkpoints WHERE thread_id = ? AND run_id = ?
        ORDER BY rowid ASC`,
-    ).all(threadId, runId) as Pick<CheckpointRow, "id" | "phase" | "commit_sha" | "created_at">[]
+      )
+      .all(threadId, runId) as Pick<CheckpointRow, "id" | "phase" | "commit_sha" | "created_at">[]
     const baseline = rows.find((row) => row.phase === "baseline")
     const final = rows.filter((row) => row.phase === "final").at(-1)
     const result: RunSnapshots = baseline?.commit_sha
@@ -147,7 +162,8 @@ export const apply: CheckpointsPlugin = (ctx) => {
     result.after = final.commit_sha
     result.finalAt = final.created_at
     for (const event of ctx.storage.events.readRunEvents(threadId, runId, "checkpoint.created")) {
-      const payload = event.payload as Partial<CheckpointInput> & { checkpointId?: unknown } | null
+      const payload = event.payload as
+        (Partial<CheckpointInput> & { checkpointId?: unknown }) | null
       if (payload?.checkpointId === final.id) {
         if (payload.workspace) result.workspace = payload.workspace
         if (payload.sharedWorktree === true) result.sharedWorktree = true
@@ -190,7 +206,9 @@ export const apply: CheckpointsPlugin = (ctx) => {
       runId: input.runId,
       type: "checkpoint.created",
       payload: {
-        checkpointId: checkpoint.id, runId: input.runId, phase: input.phase,
+        checkpointId: checkpoint.id,
+        runId: input.runId,
+        phase: input.phase,
         ...(input.changedPaths ? { changedPaths: input.changedPaths } : {}),
         ...(input.workspace ? { workspace: input.workspace } : {}),
         ...(input.sharedWorktree ? { sharedWorktree: true } : {}),
@@ -211,60 +229,96 @@ export const apply: CheckpointsPlugin = (ctx) => {
     active.set(runId, run)
   }
 
-  async function captureBaseline(threadId: string, runId: string, cwd: string, cancel: AbortSignal) {
-    const signal = AbortSignal.any([cancel, AbortSignal.timeout(8_000)])
-    const workspace = await untilAbort(checkpointWorkspace(cwd, signal), signal).catch(() => undefined)
-    if (!workspace || cancel.aborted) return
+  async function captureBaseline(
+    threadId: string,
+    runId: string,
+    cwd: string,
+    cancel: AbortSignal,
+  ) {
+    if (disposed.signal.aborted) return
+    const signal = AbortSignal.any([disposed.signal, cancel, AbortSignal.timeout(8_000)])
+    const workspace = await track(
+      untilAbort(checkpointWorkspace(cwd, signal), signal).catch(() => undefined),
+    )
+    if (!workspace || signal.aborted) return
     const run: TrackedRun = { workspace, sharedWorktree: false }
-    const job = serialize(workspace.root, async () => {
-      signal.throwIfAborted()
-      activate(runId, run)
-      const captured = await capture(cwd, threadId, runId, "baseline", signal)
-      signal.throwIfAborted()
-      store({ id: `ck_${randomUUID()}`, threadId, runId, phase: "baseline",
-        gitRef: captured.ref, commitSha: captured.commitSha, label: null })
-    })
+    const job = track(
+      serialize(workspace.root, async () => {
+        signal.throwIfAborted()
+        activate(runId, run)
+        const captured = await capture(cwd, threadId, runId, "baseline", signal)
+        signal.throwIfAborted()
+        store({
+          id: `ck_${randomUUID()}`,
+          threadId,
+          runId,
+          phase: "baseline",
+          gitRef: captured.ref,
+          commitSha: captured.commitSha,
+          label: null,
+        })
+      }),
+    )
     await untilAbort(job, signal).catch(() => undefined)
     // Even when baseline capture timed out, this run's writes may overlap another run.
-    if (!cancel.aborted) activate(runId, run)
+    if (!signal.aborted) activate(runId, run)
   }
 
   /** Register the final job at publication, then wait for native execution to settle. */
   function onEvent(event: ThreadEvent): void {
+    if (disposed.signal.aborted) return
     const { threadId, runId } = event
     if (!runId || !isTerminal(event.type)) return
     const run = active.get(runId)
     const settled = run?.settled
     if (!run || !settled || run.final) return
     const { workspace } = run
-    const signal = AbortSignal.timeout(12_000)
-    run.final = serialize(workspace.root, async () => {
-      let nativeSettled = false
-      try {
-        await untilAbort(settled, signal)
-        nativeSettled = true
-        const before = run.unbased ? undefined : runSnapshots(threadId, runId).before
-        if (!before) return
-        const saved = await capture(workspace.cwd, threadId, runId, "final", signal)
-        const changedPaths = run.sharedWorktree ? undefined : await readCheckpointPaths(
-          workspaceRange(workspace, before, saved.commitSha),
-        ).catch(() => undefined)
-        store({ id: `ck_${randomUUID()}`, threadId, runId, phase: "final",
-          gitRef: saved.ref, commitSha: saved.commitSha, label: null, workspace,
-          sharedWorktree: run.sharedWorktree,
-          ...(changedPaths && !run.sharedWorktree ? { changedPaths } : {}) })
-      } finally {
-        // Release the window before the next queued baseline starts. A timed-out
-        // native turn can still modify this worktree until its driver settles.
-        if (nativeSettled) active.delete(runId)
-        else void settled.then(() => active.delete(runId))
-      }
-    }).catch(() => undefined)
+    const signal = AbortSignal.any([disposed.signal, AbortSignal.timeout(12_000)])
+    run.final = track(
+      serialize(workspace.root, async () => {
+        let nativeSettled = false
+        try {
+          await untilAbort(settled, signal)
+          nativeSettled = true
+          signal.throwIfAborted()
+          const before = run.unbased ? undefined : runSnapshots(threadId, runId).before
+          if (!before) return
+          const saved = await capture(workspace.cwd, threadId, runId, "final", signal)
+          signal.throwIfAborted()
+          const changedPaths = run.sharedWorktree
+            ? undefined
+            : await readCheckpointPaths(
+                workspaceRange(workspace, before, saved.commitSha),
+                signal,
+              ).catch(() => undefined)
+          signal.throwIfAborted()
+          store({
+            id: `ck_${randomUUID()}`,
+            threadId,
+            runId,
+            phase: "final",
+            gitRef: saved.ref,
+            commitSha: saved.commitSha,
+            label: null,
+            workspace,
+            sharedWorktree: run.sharedWorktree,
+            ...(changedPaths && !run.sharedWorktree ? { changedPaths } : {}),
+          })
+        } finally {
+          // Release the window before the next queued baseline starts. A timed-out
+          // native turn can still modify this worktree until its driver settles.
+          if (nativeSettled) active.delete(runId)
+          else void settled.then(() => active.delete(runId))
+        }
+      }).catch(() => undefined),
+    )
   }
 
   async function workspaceKey(threadId: string) {
     const cwd = threadCwd(ctx, threadId)
-    const workspace = await checkpointWorkspace(cwd, AbortSignal.timeout(2_000)).catch(() => undefined)
+    const workspace = await checkpointWorkspace(cwd, AbortSignal.timeout(2_000)).catch(
+      () => undefined,
+    )
     return workspace?.root ?? cwd
   }
 
@@ -276,14 +330,19 @@ export const apply: CheckpointsPlugin = (ctx) => {
       if (run) run.settled = settled
     },
     waitForFinal: (runId) => active.get(runId)?.final,
-    abandonBaseline: (runId) => { active.delete(runId) },
+    abandonBaseline: (runId) => {
+      active.delete(runId)
+    },
     async moveExecution(runId, cwd, cancel) {
+      if (disposed.signal.aborted) return
       const run = active.get(runId)
       if (!run) return
-      const signal = AbortSignal.any([cancel, AbortSignal.timeout(2_000)])
-      const workspace = await untilAbort(checkpointWorkspace(cwd, signal), signal).catch(() => undefined)
+      const signal = AbortSignal.any([disposed.signal, cancel, AbortSignal.timeout(2_000)])
+      const workspace = await track(
+        untilAbort(checkpointWorkspace(cwd, signal), signal).catch(() => undefined),
+      )
       active.delete(runId)
-      if (workspace && !cancel.aborted) activate(runId, { ...run, workspace, unbased: true })
+      if (workspace && !signal.aborted) activate(runId, { ...run, workspace, unbased: true })
     },
     list(threadId) {
       const rows = ctx.storage.db
@@ -346,7 +405,14 @@ export const apply: CheckpointsPlugin = (ctx) => {
 
   ctx.provide("checkpoints", service)
   const unsubscribe = ctx.sessions.subscribeAll(onEvent)
-  ctx.effect(() => () => unsubscribe())
+  ctx.effect(() => async () => {
+    unsubscribe()
+    disposed.abort()
+    while (inflight.size > 0 || queues.size > 0) {
+      await Promise.allSettled([...inflight, ...queues.values()])
+    }
+    active.clear()
+  })
 }
 
 apply.inject = inject

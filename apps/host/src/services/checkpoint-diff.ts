@@ -3,6 +3,7 @@ import { realpath } from "node:fs/promises"
 import { resolve } from "node:path"
 import { promisify } from "node:util"
 import { mobileRunChangedFile, type MobileRunChangedFile } from "@pigcode/contracts"
+import { execGitProcess } from "./git"
 
 const exec = promisify(execFile)
 const commandTimeout = 8_000
@@ -27,18 +28,35 @@ export interface CheckpointWorkspace {
   prefix: string
 }
 
-export async function checkpointWorkspace(cwd: string, signal: AbortSignal): Promise<CheckpointWorkspace> {
-  const query = async (field: string) => (await exec("git", ["rev-parse", field], {
-    cwd, env, signal, maxBuffer: 16 * 1024,
-  })).stdout.replace(/\r?\n$/, "")
+export async function checkpointWorkspace(
+  cwd: string,
+  signal: AbortSignal,
+): Promise<CheckpointWorkspace> {
+  const query = async (field: string) =>
+    (await execGitProcess(cwd, ["rev-parse", field], { signal, maxBuffer: 16 * 1024 })).replace(
+      /\r?\n$/,
+      "",
+    )
   const [root, gitDir, prefix] = await Promise.all([
-    query("--show-toplevel"), query("--git-common-dir"), query("--show-prefix"),
+    query("--show-toplevel"),
+    query("--git-common-dir"),
+    query("--show-prefix"),
   ])
   return { cwd, root: await realpath(root), gitDir: resolve(cwd, gitDir), prefix }
 }
 
-export function workspaceRange(workspace: CheckpointWorkspace, before: string, after: string): CheckpointRange {
-  return { cwd: workspace.gitDir, gitDir: workspace.gitDir, prefix: workspace.prefix, before, after }
+export function workspaceRange(
+  workspace: CheckpointWorkspace,
+  before: string,
+  after: string,
+): CheckpointRange {
+  return {
+    cwd: workspace.gitDir,
+    gitDir: workspace.gitDir,
+    prefix: workspace.prefix,
+    before,
+    after,
+  }
 }
 
 function diffArgs(range: CheckpointRange, options: string[], path?: string): string[] {
@@ -46,21 +64,33 @@ function diffArgs(range: CheckpointRange, options: string[], path?: string): str
     throw new Error("invalid checkpoint commit")
   }
   return [
-    "--literal-pathspecs", ...(range.gitDir ? ["--git-dir", range.gitDir] : []),
-    "diff", range.prefix === undefined ? "--relative" : "--relative=" + range.prefix,
-    "--no-color", "--no-ext-diff",
-    "--no-textconv", "--no-renames", "--submodule=short", ...options,
-    range.before, range.after, "--", ...(path === undefined ? [] : [(range.prefix ?? "") + path]),
+    "--literal-pathspecs",
+    ...(range.gitDir ? ["--git-dir", range.gitDir] : []),
+    "diff",
+    range.prefix === undefined ? "--relative" : "--relative=" + range.prefix,
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--submodule=short",
+    ...options,
+    range.before,
+    range.after,
+    "--",
+    ...(path === undefined ? [] : [(range.prefix ?? "") + path]),
   ]
 }
 
 /** Names remain useful if the repository or checkpoint objects become unavailable. */
-export async function readCheckpointPaths(range: CheckpointRange): Promise<string[]> {
-  const { stdout } = await exec("git", diffArgs(range, ["--name-only", "-z"]), {
-    cwd: range.cwd,
-    env,
+export async function readCheckpointPaths(
+  range: CheckpointRange,
+  cancel?: AbortSignal,
+): Promise<string[]> {
+  const timeout = AbortSignal.timeout(2_000)
+  const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout
+  const stdout = await execGitProcess(range.cwd, diffArgs(range, ["--name-only", "-z"]), {
     maxBuffer: maxStatBytes,
-    timeout: 2_000,
+    signal,
   })
   const paths: string[] = []
   let bytes = 2
@@ -74,7 +104,10 @@ export async function readCheckpointPaths(range: CheckpointRange): Promise<strin
 }
 
 /** Read stats from two saved trees, scoped to the thread's working directory. */
-export async function readCheckpointChanges(range: CheckpointRange, path?: string): Promise<MobileRunChangedFile[]> {
+export async function readCheckpointChanges(
+  range: CheckpointRange,
+  path?: string,
+): Promise<MobileRunChangedFile[]> {
   const { stdout } = await exec("git", diffArgs(range, ["--numstat", "-z"], path), {
     cwd: range.cwd,
     env,
@@ -86,9 +119,11 @@ export async function readCheckpointChanges(range: CheckpointRange, path?: strin
     const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(record)
     if (!match) continue
     const [, added, removed, filePath] = match
-    const result = mobileRunChangedFile.safeParse(added === "-" || removed === "-"
-      ? { path: filePath, binary: true }
-      : { path: filePath, added: Number(added), removed: Number(removed) })
+    const result = mobileRunChangedFile.safeParse(
+      added === "-" || removed === "-"
+        ? { path: filePath, binary: true }
+        : { path: filePath, added: Number(added), removed: Number(removed) },
+    )
     if (result.success) files.push(result.data)
   }
   return files

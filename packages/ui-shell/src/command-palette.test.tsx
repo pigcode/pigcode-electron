@@ -161,6 +161,41 @@ describe("CommandPalette", () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
+  it("clears the previous query synchronously on reopen and closes immediately on Escape", async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    const registry = createExtensionRegistry()
+    registry.register(
+      "command",
+      command("plugins", { key: "settings.plugins" }, () => {}),
+    )
+    const palette = (open: boolean) => (
+      <LocaleProvider locale="zh-CN">
+        <ExtensionRegistryScope registry={registry}>
+          <CommandPalette
+            open={open}
+            onClose={onClose}
+            projects={[]}
+            threads={[]}
+            activeThreadId={null}
+            onNewThread={() => {}}
+            onOpenThread={() => {}}
+          />
+        </ExtensionRegistryScope>
+      </LocaleProvider>
+    )
+    const { rerender } = render(palette(true))
+    await user.type(screen.getByLabelText("搜索或输入命令"), "插件")
+    expect((screen.getByLabelText("搜索或输入命令") as HTMLInputElement).value).toBe("插件")
+
+    rerender(palette(false))
+    rerender(palette(true))
+    expect((screen.getByLabelText("搜索或输入命令") as HTMLInputElement).value).toBe("")
+    expect(document.activeElement).toBe(screen.getByLabelText("搜索或输入命令"))
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
   it("lists the same threads as the sidebar: no archived ones, none from removed projects", () => {
     const thread = (id: string, projectId: string, archivedAt: string | null = null) => ({
       id,

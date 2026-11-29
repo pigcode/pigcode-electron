@@ -59,6 +59,37 @@ describe("mobile LAN direct server", () => {
     }
   })
 
+  it("flushes a final binary frame before closing the socket", async () => {
+    const server = await openLanServer({
+      onConnection: (conn) => ({
+        onMessage: () => {
+          conn.send(Buffer.from("final-revoked-notice"))
+          conn.close()
+        },
+        onClose: () => {},
+      }),
+    })
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`)
+      ws.binaryType = "arraybuffer"
+      const events: string[] = []
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener("open", () => ws.send(Buffer.from("trigger")))
+        ws.addEventListener("message", ({ data }) => {
+          events.push(`msg:${Buffer.from(data as ArrayBuffer).toString("utf8")}`)
+        })
+        ws.addEventListener("close", () => {
+          events.push("close")
+          resolve()
+        })
+        ws.addEventListener("error", () => reject(new Error("ws error")))
+      })
+      expect(events).toEqual(["msg:final-revoked-notice", "close"])
+    } finally {
+      server.close()
+    }
+  })
+
   it("authenticates paired devices via Noise IK over LAN and refuses unpaired devices or QR pairing", async () => {
     const pairedKeys = noiseKeyPair(randomBytes(32))
     const host = await startMobileHost()
@@ -66,7 +97,11 @@ describe("mobile LAN direct server", () => {
 
     try {
       await mobile.readyLanAddresses()
-      const identity = (await (mobile as unknown as { computerIdentity(): Promise<{ publicKey: Buffer; privateKey: Buffer }> }).computerIdentity())
+      const identity = await (
+        mobile as unknown as {
+          computerIdentity(): Promise<{ publicKey: Buffer; privateKey: Buffer }>
+        }
+      ).computerIdentity()
       const port = (mobile as unknown as { lanServer: { port: number } }).lanServer.port
 
       // 1. 配对过的设备可直连完成 Noise IK 握手并收到 mobile.welcome
@@ -128,7 +163,9 @@ describe("mobile LAN direct server", () => {
       const strangerKeys = noiseKeyPair(randomBytes(32))
       const ws2 = new WebSocket(`ws://127.0.0.1:${port}/ws`)
       ws2.binaryType = "arraybuffer"
-      await new Promise<void>((resolve) => ws2.addEventListener("open", () => resolve(), { once: true }))
+      await new Promise<void>((resolve) =>
+        ws2.addEventListener("open", () => resolve(), { once: true }),
+      )
       const init2 = beginNoise(
         strangerKeys,
         identity.publicKey,

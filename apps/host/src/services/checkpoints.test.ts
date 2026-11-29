@@ -173,4 +173,14 @@ describe("checkpoints service", () => {
     expect(seen.some((event) => event.type === "checkpoint.created")).toBe(true)
     expect(seen.filter((event) => event.type === "checkpoint.created")).toHaveLength(1)
   })
+
+  it("drains in-flight final checkpoint git processes before fiber disposal completes", async () => {
+    const { ctx, thread, root } = await setupGitThread()
+    const { runId } = await ctx.agents.startRun(thread.id, "hello")
+    await waitFor(() => ctx.agents.getRunStatus(runId) === "completed")
+    await ctx.fiber.dispose()
+    contexts.splice(contexts.indexOf(ctx), 1)
+    await rm(root, { recursive: true, force: true })
+    roots.splice(roots.indexOf(root), 1)
+  })
 })

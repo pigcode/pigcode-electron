@@ -6,6 +6,19 @@ import { networkInterfaces } from "node:os"
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 const MAX_FRAME_BYTES = 65535
 const MAX_HTTP_HEADER_BYTES = 16 * 1024
+const GRACEFUL_CLOSE_TIMEOUT_MS = 500
+
+/** 先半关闭冲刷待发送帧（例如 device.revoked + WS Close），超时再兜底销毁句柄，避免 Windows 下立即 destroy 丢帧。 */
+function endSocketGracefully(socket: Socket, trailing?: Buffer | string): void {
+  if (socket.destroyed) return
+  const forceDestroy = setTimeout(() => {
+    if (!socket.destroyed) socket.destroy()
+  }, GRACEFUL_CLOSE_TIMEOUT_MS)
+  forceDestroy.unref()
+  socket.once("close", () => clearTimeout(forceDestroy))
+  if (trailing !== undefined) socket.end(trailing)
+  else socket.end()
+}
 
 export interface LanConnection {
   send(payload: Buffer): void
@@ -102,11 +115,7 @@ function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
   return out
 }
 
-function attachWebSocketSocket(
-  socket: Socket,
-  initialHead: Buffer,
-  events: LanServerEvents,
-): void {
+function attachWebSocketSocket(socket: Socket, initialHead: Buffer, events: LanServerEvents): void {
   socket.setNoDelay(true)
   socket.setKeepAlive(true, 15_000)
 
@@ -135,10 +144,7 @@ function attachWebSocketSocket(
       closed = true
       buffer = Buffer.alloc(0)
       fragmentedChunks = []
-      if (!socket.destroyed) {
-        socket.end(encodeWsFrame(0x08, Buffer.alloc(0)))
-        socket.destroy()
-      }
+      endSocketGracefully(socket, encodeWsFrame(0x08, Buffer.alloc(0)))
       handlers.onClose()
     },
   }
@@ -215,7 +221,8 @@ function attachWebSocketSocket(
         }
         fragmentedChunks.push(payload)
         if (fin) {
-          const full = fragmentedChunks.length === 1 ? fragmentedChunks[0]! : Buffer.concat(fragmentedChunks)
+          const full =
+            fragmentedChunks.length === 1 ? fragmentedChunks[0]! : Buffer.concat(fragmentedChunks)
           fragmentedChunks = []
           fragmentedBytes = 0
           inFragment = false
@@ -241,7 +248,12 @@ function attachWebSocketSocket(
   drainFrames()
 }
 
-function handleUpgrade(req: IncomingMessage, socket: Socket, head: Buffer, events: LanServerEvents): void {
+function handleUpgrade(
+  req: IncomingMessage,
+  socket: Socket,
+  head: Buffer,
+  events: LanServerEvents,
+): void {
   const path = (req.url ?? "").split("?")[0]
   const upgrade = req.headers.upgrade
   const key = req.headers["sec-websocket-key"]
@@ -254,12 +266,13 @@ function handleUpgrade(req: IncomingMessage, socket: Socket, head: Buffer, event
     key.trim().length === 0 ||
     head.length > MAX_HTTP_HEADER_BYTES
   ) {
-    socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-    socket.destroy()
+    endSocketGracefully(socket, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
     return
   }
 
-  const accept = createHash("sha1").update(key.trim() + WS_GUID).digest("base64")
+  const accept = createHash("sha1")
+    .update(key.trim() + WS_GUID)
+    .digest("base64")
   socket.write(
     `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
   )
