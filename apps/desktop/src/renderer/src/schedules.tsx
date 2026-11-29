@@ -1,14 +1,15 @@
-/** 定时任务页容器：聚合所有主机的定时任务，并在新建与操作时路由到对应主机 RPC。 */
+/** 定时任务页容器：聚合所有主机的定时任务，新建时与新会话一致支持跨主机逻辑项目与行内运行主机切换。 */
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { HOST_LOCAL_ID, type HostSummary } from "@pigcode/contracts"
 import {
   HostPool,
-  normalizeLogicalProjectKey,
+  groupLogicalProjects,
   useAppStore,
   useContributions,
   useHostPool,
   type Connection,
 } from "@pigcode/client-runtime"
+import { useLocale, type HostPickerOption } from "@pigcode/ui-primitives"
 import {
   SchedulesPage,
   type RunNowResult,
@@ -58,8 +59,9 @@ export function SchedulesContainer({
   preferredHostId?: string | undefined
   onOpenThread: (threadId: string, hostId?: string) => void
   onAddHost?: (() => void) | undefined
-  onAddProjectOnHost?: ((hostId: string) => void) | undefined
+  onAddProjectOnHost?: ((hostId: string, projectName?: string) => void) | undefined
 }) {
+  const { t } = useLocale()
   const fallbackPool = useMemo(
     () => new HostPool({ localConnection: deps.connection, localStore: deps.store }),
     [deps.connection, deps.store],
@@ -69,12 +71,41 @@ export function SchedulesContainer({
   const [pickedHostId, setPickedHostId] = useState<string>(() =>
     pool.resolveTargetHostId(preferredHostId),
   )
-  const [preferredProjectName, setPreferredProjectName] = useState<string | null>(null)
-  const createHostId = pool.resolveTargetHostId(pickedHostId)
+  const [pickedLogicalKey, setPickedLogicalKey] = useState<string | null>(null)
+  const rawCreateHostId = pool.resolveTargetHostId(pickedHostId)
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [historyRevision, setHistoryRevision] = useState(0)
+
+  const logicalProjects = useMemo(
+    () => groupLogicalProjects(pool.mixedProjects()),
+    [pool, poolSnap.revision],
+  )
+  const activeGroup = useMemo(() => {
+    if (pickedLogicalKey) {
+      const matched = logicalProjects.find((group) => group.key === pickedLogicalKey)
+      if (matched) return matched
+    }
+    const slotActiveId = pool.slot(rawCreateHostId).store.getSnapshot().activeProjectId
+    if (slotActiveId) {
+      const matched = logicalProjects.find(
+        (group) => group.bindings[rawCreateHostId]?.project.id === slotActiveId,
+      )
+      if (matched) return matched
+    }
+    return (
+      logicalProjects.find((group) => Boolean(group.bindings[rawCreateHostId])) ??
+      logicalProjects[0]
+    )
+  }, [logicalProjects, pickedLogicalKey, pool, rawCreateHostId, poolSnap.revision])
+
+  // 确保新建定时任务的目标主机与当前选中项目绑定一致，避免把某主机的项目 ID 发往另一台主机。
+  const createHostId = useMemo(() => {
+    if (!activeGroup) return rawCreateHostId
+    if (activeGroup.bindings[rawCreateHostId]) return rawCreateHostId
+    return activeGroup.primary.host.id
+  }, [activeGroup, rawCreateHostId])
 
   const mixed = useMemo(() => pool.mixedSchedules(), [pool, poolSnap.revision])
   const schedules = useMemo(() => mixed.map((entry) => entry.schedule), [mixed])
@@ -159,30 +190,81 @@ export function SchedulesContainer({
     return result
   }
 
+  const selectableProjects = useMemo(() => {
+    if (editingScheduleId || logicalProjects.length === 0) return state.projects
+    return logicalProjects.map(
+      (group) => group.bindings[createHostId]?.project ?? group.primary.project,
+    )
+  }, [editingScheduleId, logicalProjects, state.projects, createHostId])
+
   const preferredProjectId = useMemo(() => {
-    if (preferredProjectName) {
-      const targetKey = normalizeLogicalProjectKey(preferredProjectName)
-      const matched = state.projects.find(
-        (project) => normalizeLogicalProjectKey(project.name) === targetKey,
-      )
-      if (matched) return matched.id
+    if (editingScheduleId) return state.activeProjectId
+    return activeGroup?.bindings[createHostId]?.project.id ?? state.activeProjectId
+  }, [editingScheduleId, activeGroup, createHostId, state.activeProjectId])
+
+  const hostOptions = useMemo<HostPickerOption[] | undefined>(() => {
+    if (editingScheduleId || poolSnap.hosts.length === 0 || !activeGroup) return undefined
+    return poolSnap.hosts.map((host) => {
+      const binding = activeGroup.bindings[host.id]
+      const offline = host.status !== "connected"
+      if (binding) {
+        const channelMeta =
+          host.id === HOST_LOCAL_ID
+            ? t("hosts.localTag")
+            : t(`settings.remoteHosts.channel.${host.channel}`)
+        return {
+          host,
+          ready: !offline,
+          detail: binding.project.rootPath,
+          meta: offline ? t("hosts.offlineBadge") : channelMeta,
+          disabled: offline,
+        }
+      }
+      if (!offline && onAddProjectOnHost) {
+        return {
+          host,
+          ready: false,
+          meta: t("hosts.setupProjectDir"),
+          onAction: () => onAddProjectOnHost(host.id, activeGroup.name),
+        }
+      }
+      return {
+        host,
+        ready: false,
+        meta: t("hosts.offlineBadge"),
+        disabled: true,
+      }
+    })
+  }, [editingScheduleId, poolSnap.hosts, activeGroup, onAddProjectOnHost, t])
+
+  function handleSelectProject(projectId: string): void {
+    const targetGroup = logicalProjects.find((group) =>
+      Object.values(group.bindings).some((binding) => binding.project.id === projectId),
+    )
+    if (!targetGroup) return
+    setPickedLogicalKey(targetGroup.key)
+    if (!targetGroup.bindings[createHostId]) {
+      setPickedHostId(targetGroup.primary.host.id)
     }
-    return state.activeProjectId
-  }, [preferredProjectName, state.projects, state.activeProjectId])
+  }
+
+  function handleSelectHost(nextHostId: string): void {
+    setPickedHostId(nextHostId)
+    if (activeGroup && !activeGroup.bindings[nextHostId]) {
+      setPickedLogicalKey(null)
+    }
+  }
 
   return (
     <SchedulesPage
       schedules={schedules}
-      projects={state.projects}
+      projects={selectableProjects}
       preferredProjectId={preferredProjectId}
+      onSelectProject={handleSelectProject}
       hosts={poolSnap.hosts}
+      hostOptions={hostOptions}
       targetHostId={createHostId}
-      onTargetHostChange={(nextHostId) => {
-        const current =
-          state.projects.find((project) => project.id === preferredProjectId) ?? state.projects[0]
-        if (current) setPreferredProjectName(current.name)
-        setPickedHostId(nextHostId)
-      }}
+      onTargetHostChange={handleSelectHost}
       onAddHost={onAddHost}
       scheduleHosts={scheduleHosts}
       onEditingScheduleChange={(editing) => setEditingScheduleId(editing?.id ?? null)}

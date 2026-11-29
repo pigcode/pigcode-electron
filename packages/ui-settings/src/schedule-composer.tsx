@@ -1,5 +1,5 @@
 /** 定时任务直接使用会话 Composer，模型选项写进任务。 */
-import { useMemo } from "react"
+import { useMemo, type ReactNode } from "react"
 import { MessageSquareText } from "lucide-react"
 import { runtimeModeSchema, type Project, type ScheduleExecution } from "@pigcode/contracts"
 import {
@@ -22,6 +22,7 @@ export function ScheduleComposer({
   projects,
   projectId,
   projectLocked,
+  hostControls,
   legacy,
   execution,
   agentOptions,
@@ -36,6 +37,7 @@ export function ScheduleComposer({
   projects: readonly Project[]
   projectId: string | null
   projectLocked: boolean
+  hostControls?: ReactNode
   legacy: { id: string; thread?: ScheduleThreadOption | undefined } | null
   execution: ScheduleExecution
   agentOptions: ScheduleAgentOptions
@@ -110,6 +112,7 @@ export function ScheduleComposer({
                 side="top"
               />
             )}
+            {hostControls}
             {project
               ? workspaceControls?.({
                   projectId: project.id,

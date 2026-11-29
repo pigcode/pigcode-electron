@@ -11,7 +11,13 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import type { HostSummary, Project, Schedule, ScheduleStatus } from "@pigcode/contracts"
-import { Button, Spinner, toHostError, useLocale } from "@pigcode/ui-primitives"
+import {
+  Button,
+  Spinner,
+  toHostError,
+  useLocale,
+  type HostPickerOption,
+} from "@pigcode/ui-primitives"
 import { KeepAwakeRow } from "./keep-awake-row"
 import { ScheduleCard } from "./schedule-card"
 import { ScheduleConfirmDialog } from "./schedule-confirm-dialog"
@@ -51,7 +57,9 @@ export interface SchedulesPageProps {
   threads: ScheduleThreadOption[]
   projects: readonly Project[]
   preferredProjectId?: string | null | undefined
+  onSelectProject?: ((projectId: string) => void) | undefined
   hosts?: readonly HostSummary[] | undefined
+  hostOptions?: readonly HostPickerOption[] | undefined
   targetHostId?: string | undefined
   onTargetHostChange?: ((hostId: string) => void) | undefined
   onAddHost?: (() => void) | undefined
@@ -113,7 +121,9 @@ export function SchedulesPage({
   threads,
   projects,
   preferredProjectId,
+  onSelectProject,
   hosts,
+  hostOptions,
   targetHostId,
   onTargetHostChange,
   onAddHost,
@@ -201,7 +211,9 @@ export function SchedulesPage({
         threads={threads}
         projects={projects}
         preferredProjectId={preferredProjectId}
+        onSelectProject={onSelectProject}
         hosts={hosts}
+        hostOptions={hostOptions}
         targetHostId={targetHostId}
         onTargetHostChange={onTargetHostChange}
         onAddHost={onAddHost}

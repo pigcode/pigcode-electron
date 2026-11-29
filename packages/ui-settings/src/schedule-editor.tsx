@@ -21,16 +21,16 @@ import {
   Input,
   Menu,
   PageCrumbs,
-  StatusDot,
   toHostError,
   useLocale,
+  type HostPickerOption,
   type StatusTone,
 } from "@pigcode/ui-primitives"
 import { ScheduleConfirmDialog } from "./schedule-confirm-dialog"
 import { ScheduleComposer } from "./schedule-composer"
 import { ScheduleHistory, type ScheduleRunsPage } from "./schedule-history"
-import { ScheduleHostField } from "./schedule-host-field"
-import { STATUS_KEYS, fill, formatWhen, runReason } from "./schedule-format"
+import { ScheduleHostControls, ScheduleHostHint, ScheduleStatusField } from "./schedule-host-field"
+import { fill, runReason } from "./schedule-format"
 import { ScheduleRuleField, type RuleValue } from "./schedule-rule-field"
 import type {
   CreateScheduleInput,
@@ -55,7 +55,9 @@ export interface ScheduleEditorProps {
   threads: ScheduleThreadOption[]
   projects: readonly Project[]
   preferredProjectId?: string | null | undefined
+  onSelectProject?: ((projectId: string) => void) | undefined
   hosts?: readonly HostSummary[] | undefined
+  hostOptions?: readonly HostPickerOption[] | undefined
   targetHostId?: string | undefined
   onTargetHostChange?: ((hostId: string) => void) | undefined
   onAddHost?: (() => void) | undefined
@@ -123,7 +125,9 @@ export function ScheduleEditor({
   threads,
   projects,
   preferredProjectId,
+  onSelectProject,
   hosts,
+  hostOptions,
   targetHostId,
   onTargetHostChange,
   onAddHost,
@@ -141,7 +145,7 @@ export function ScheduleEditor({
   onDeleteRun,
   onOpenThread,
 }: ScheduleEditorProps) {
-  const { t, locale } = useLocale()
+  const { t } = useLocale()
   const hostOffline = Boolean(scheduleHost && scheduleHost.status !== "connected")
   const target = schedule?.target
   const [initial] = useState(() => ({
@@ -155,6 +159,15 @@ export function ScheduleEditor({
   const [title, setTitle] = useState(initial.title)
   const [pickedProjectId, setPickedProjectId] = useState<string | null>(null)
   const [execution, setExecution] = useState<ScheduleExecution>(initial.execution)
+  const [lastHostId, setLastHostId] = useState(targetHostId)
+  if (!schedule && targetHostId !== lastHostId) {
+    setLastHostId(targetHostId)
+    setPickedProjectId(null)
+    setExecution((current) => ({
+      permissionMode: current.permissionMode,
+      ...(current.planMode ? { planMode: current.planMode } : {}),
+    }))
+  }
   const [prompt, setPrompt] = useState<ComposerDraft>(initial.prompt)
   const [value, setValue] = useState<RuleValue>(initial.value)
   const [ruleValid, setRuleValid] = useState(true)
@@ -366,42 +379,8 @@ export function ScheduleEditor({
               {t("hosts.offlineReadonlyHint")}
             </div>
           ) : null}
-          <ScheduleHostField
-            isEditing={schedule !== null}
-            hosts={hosts}
-            targetHostId={targetHostId}
-            scheduleHost={scheduleHost}
-            projectCount={projects.length}
-            hostOffline={hostOffline}
-            saving={saving}
-            onAddHost={onAddHost}
-            onSelectHost={
-              onTargetHostChange
-                ? (nextHost) => {
-                    setPickedProjectId(null)
-                    onTargetHostChange(nextHost)
-                  }
-                : undefined
-            }
-          />
           {schedule && status ? (
-            <div className="field">
-              <span className="label">{t("schedules.field.status")}</span>
-              <span className="schedule-status-chip" data-status={status}>
-                <StatusDot tone={STATUS_TONES[status]} />
-                <span>{t(STATUS_KEYS[status])}</span>
-                {status === "active" && schedule.nextRunAt ? (
-                  <span className="muted">
-                    {fill(t("schedules.nextRun"), {
-                      when: formatWhen(schedule.nextRunAt, locale, Date.now()),
-                    })}
-                  </span>
-                ) : null}
-                <span className="muted">
-                  {fill(t("schedules.runCount"), { count: String(schedule.runCount) })}
-                </span>
-              </span>
-            </div>
+            <ScheduleStatusField schedule={schedule} tone={STATUS_TONES[status]} />
           ) : null}
           <label className="field">
             <span className="label">{t("schedules.field.title")}</span>
@@ -446,9 +425,23 @@ export function ScheduleEditor({
                 projects={projects}
                 projectId={projectId || null}
                 projectLocked={target?.kind === "project"}
+                hostControls={
+                  <ScheduleHostControls
+                    isEditing={schedule !== null}
+                    hosts={hosts}
+                    hostOptions={hostOptions}
+                    targetHostId={targetHostId}
+                    scheduleHost={scheduleHost}
+                    hostOffline={hostOffline}
+                    saving={saving}
+                    onAddHost={onAddHost}
+                    onSelectHost={onTargetHostChange}
+                  />
+                }
                 legacy={legacyThreadId ? { id: legacyThreadId, thread: legacyThread } : null}
                 onProjectChange={(id) => {
                   setPickedProjectId(id)
+                  onSelectProject?.(id)
                   if (id !== projectId)
                     setExecution((current) => ({ ...current, worktree: undefined }))
                 }}
@@ -461,6 +454,12 @@ export function ScheduleEditor({
                 onSubmit={(text, options) => void submit(text, options)}
               />
             </div>
+            <ScheduleHostHint
+              isEditing={schedule !== null}
+              hosts={hosts}
+              targetHostId={targetHostId}
+              projectCount={projects.length}
+            />
           </div>
           {failure ? (
             <p className="error-text" role="alert">

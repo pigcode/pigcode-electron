@@ -480,7 +480,7 @@ export function App({ store, connection, plugins, locale, hostPool: providedHost
             preferredHostId={activeSlot.id}
             onOpenThread={(threadId, hostId) => openThread(threadId, hostId)}
             onAddHost={() => setAddHostOpen(true)}
-            onAddProjectOnHost={(hostId) => requestBindProject(hostId)}
+            onAddProjectOnHost={(hostId, projectName) => requestBindProject(hostId, projectName)}
           />
         ) : (
           <AppearanceContext.Provider value={appearance}>

@@ -107,6 +107,7 @@ export function HostPickerMenu({
   options,
   onAddHost,
   variant = "chip",
+  side = "bottom",
   onlineOnly = false,
   disabled = false,
   label,
@@ -118,6 +119,7 @@ export function HostPickerMenu({
   options?: readonly HostPickerOption[] | undefined
   onAddHost?: (() => void) | undefined
   variant?: "chip" | "field" | "sidebar" | undefined
+  side?: "top" | "bottom" | undefined
   onlineOnly?: boolean | undefined
   disabled?: boolean | undefined
   label?: string | undefined
@@ -189,7 +191,7 @@ export function HostPickerMenu({
         )}
       </Menu.Trigger>
       <Menu.Portal>
-        <Menu.Positioner side="bottom" align="start" sideOffset={6}>
+        <Menu.Positioner side={side} align="start" sideOffset={6}>
           <Menu.Popup className="host-picker-menu">
             {radioOptions.length > 0 ? (
               <Menu.RadioGroup value={active.id} onValueChange={(nextId) => onChange(nextId)}>

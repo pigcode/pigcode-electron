@@ -159,4 +159,56 @@ describe("Multi-host SchedulesPage", () => {
     await userEvent.click(await screen.findByRole("menuitem", { name: /添加远程主机/ }))
     expect(onAddHost).toHaveBeenCalledTimes(1)
   })
+
+  it("places target host picker right after project selector inside composer bar and forwards project selection & setup-location action", async () => {
+    const onSelectProject = vi.fn()
+    const onBind = vi.fn()
+    render(
+      <LocaleProvider locale="zh-CN">
+        <SchedulesPage
+          schedules={[]}
+          threads={[]}
+          projects={[
+            SAMPLE_PROJECT,
+            {
+              id: "p2",
+              name: "demo23",
+              rootPath: "/remote/demo23",
+              createdAt: "2026-11-28T00:00:00.000Z",
+            },
+          ]}
+          preferredProjectId="p1"
+          onSelectProject={onSelectProject}
+          hosts={[LOCAL_HOST, ONLINE_SERVER]}
+          hostOptions={[
+            { host: LOCAL_HOST, ready: true, detail: "/srv/app", meta: "本机" },
+            { host: ONLINE_SERVER, ready: false, meta: "设置目录", onAction: onBind },
+          ]}
+          targetHostId="local"
+          onTargetHostChange={vi.fn()}
+          agentOptions={{ agents: [], catalog: {} }}
+          onCreate={vi.fn()}
+          onUpdate={vi.fn()}
+          onDelete={vi.fn()}
+          onRunNow={vi.fn()}
+          onLoadRuns={vi.fn()}
+          onDeleteRun={vi.fn()}
+        />
+      </LocaleProvider>,
+    )
+
+    await userEvent.click(screen.getByRole("button", { name: "新建任务" }))
+    const frameBar = document.querySelector(".composer-frame-bar") as HTMLElement
+    expect(frameBar).toBeTruthy()
+    expect(frameBar.querySelector(".draft-project")).toBeTruthy()
+    expect(frameBar.querySelector(".composer-host-select")).toBeTruthy()
+
+    await userEvent.click(screen.getByRole("button", { name: /项目: app/ }))
+    await userEvent.click(await screen.findByRole("menuitem", { name: /demo23/ }))
+    expect(onSelectProject).toHaveBeenCalledWith("p2")
+
+    await userEvent.click(screen.getByRole("button", { name: "运行主机" }))
+    await userEvent.click(await screen.findByRole("menuitem", { name: /Cloud VM.*设置目录/ }))
+    expect(onBind).toHaveBeenCalledTimes(1)
+  })
 })

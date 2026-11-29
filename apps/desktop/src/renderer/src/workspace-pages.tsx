@@ -33,7 +33,7 @@ export function SchedulesView(props: {
   preferredHostId?: string | undefined
   onOpenThread: (threadId: string, hostId?: string) => void
   onAddHost?: (() => void) | undefined
-  onAddProjectOnHost?: ((hostId: string) => void) | undefined
+  onAddProjectOnHost?: ((hostId: string, projectName?: string) => void) | undefined
 }) {
   return (
     <PageBoundary>
