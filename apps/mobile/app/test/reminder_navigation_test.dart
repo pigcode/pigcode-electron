@@ -1,13 +1,21 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pigcode_client/pigcode_client.dart';
+import 'package:pigcode_mobile/computer_reconnect.dart';
+import 'package:pigcode_mobile/computers.dart';
 import 'package:pigcode_mobile/host_scoped_id.dart';
+import 'package:pigcode_mobile/main.dart'
+    show PigcodeApp, computerReconnectFactoryProvider;
 import 'package:pigcode_mobile/mobile_command_journal.dart';
 import 'package:pigcode_mobile/mobile_reminders.dart';
+import 'package:pigcode_mobile/multi_computer_summary.dart';
+import 'package:pigcode_mobile/offline_cache.dart';
 import 'package:pigcode_mobile/workspace.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
@@ -310,6 +318,516 @@ void main() {
       expect((await otherComputerRemote.read('req:1'))?.commandId, 'cmd-other');
     },
   );
+
+  testWidgets(
+    'APNs tap with host-prefixed threadId opens Desktop A workspace at remote HostScopedId and reports wireThreadId to setVisible',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final desktopA = ComputerProfile(
+        address: 'wss://relay.example.com/ws/v1/connect',
+        token: 'tok-a',
+        computerKey: base64Url
+            .encode(List<int>.filled(32, 21))
+            .replaceAll('=', ''),
+        name: 'Desktop A',
+      );
+      final desktopAId = await reminderComputerId(desktopA);
+      final remoteReminder = MobileReminder(
+        version: 1,
+        eventId: 'evt-remote-b',
+        threadId: 'host:host-b:th-remote',
+        kind: ReminderKind.approval,
+        computerId: desktopAId,
+      );
+
+      final reminderBridge = _TestReminderBridge(pendingTap: remoteReminder);
+      final connection = _FakeMultiHostAppConnection(computer: desktopA);
+      addTearDown(connection.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            mobileReminderBridgeProvider.overrideWithValue(reminderBridge),
+            offlineCacheProvider.overrideWithValue(
+              OfflineCacheStore(
+                directory: () => Future.error(MissingPluginException()),
+              ),
+            ),
+            computersProvider.overrideWith(() => _TestComputers([desktopA])),
+            computerReconnectFactoryProvider.overrideWithValue(
+              (computer, identity, onChange) => ComputerReconnect(
+                dial: () async => connection,
+                observe: () async =>
+                    throw const ConnectionFailure('incompatible'),
+                onChange: onChange,
+              ),
+            ),
+            multiComputerCoordinatorFactoryProvider.overrideWithValue(
+              (cacheStore) => MultiComputerCoordinator(
+                cacheStore: cacheStore,
+                observeStatus: (_) async =>
+                    throw const ConnectionFailure('incompatible'),
+                fetchSummary: (_, _) async =>
+                    throw const ConnectionFailure('offline'),
+              ),
+            ),
+          ],
+          child: const PigcodeApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Workspace opened Desktop A with remote target HostScopedId('host-b', 'th-remote').
+      final workspaceWidget = tester.widget<MobileWorkspace>(
+        find.byType(MobileWorkspace),
+      );
+      expect(
+        workspaceWidget.initialThreadRef,
+        const HostScopedId('host-b', 'th-remote'),
+      );
+      expect(
+        find.textContaining('来自远端主机 B 的审批内容', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('本地主机 A 消息', findRichText: true),
+        findsNothing,
+      );
+
+      // Foreground visibility reports wireThreadId ('host:host-b:th-remote') for APNs suppression.
+      expect(
+        reminderBridge.visibleCalls.any(
+          (call) =>
+              call.computerId == desktopAId &&
+              call.threadId == 'host:host-b:th-remote',
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  testWidgets(
+    'tapping a remote host summary item in ComputersHub opens Desktop A at remote HostScopedId',
+    (tester) async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final desktopA = ComputerProfile(
+        address: 'wss://relay.example.com/ws/v1/connect',
+        token: 'tok-a',
+        computerKey: base64Url
+            .encode(List<int>.filled(32, 22))
+            .replaceAll('=', ''),
+        name: 'Desktop A',
+      );
+      final desktopAId = await reminderComputerId(desktopA);
+      final reminderBridge = _TestReminderBridge();
+      final connection = _FakeMultiHostAppConnection(computer: desktopA);
+      addTearDown(connection.dispose);
+
+      late MultiComputerCoordinator coordinator;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            mobileReminderBridgeProvider.overrideWithValue(reminderBridge),
+            offlineCacheProvider.overrideWithValue(
+              OfflineCacheStore(
+                directory: () => Future.error(MissingPluginException()),
+              ),
+            ),
+            computersProvider.overrideWith(() => _TestComputers([desktopA])),
+            computerReconnectFactoryProvider.overrideWithValue(
+              (computer, identity, onChange) => ComputerReconnect(
+                dial: () async => connection,
+                observe: () async =>
+                    throw const ConnectionFailure('incompatible'),
+                onChange: onChange,
+              ),
+            ),
+            multiComputerCoordinatorFactoryProvider.overrideWithValue((
+              cacheStore,
+            ) {
+              coordinator = MultiComputerCoordinator(
+                cacheStore: cacheStore,
+                observeStatus: (_) async =>
+                    throw const ConnectionFailure('incompatible'),
+                fetchSummary: (_, _) async => MobileComputerSummary(
+                  computerId: desktopAId,
+                  computerName: 'Desktop A',
+                  syncedAt: DateTime.utc(2026, 11, 30, 8, 5),
+                  counts: const MobileSummaryCounts(
+                    attention: 1,
+                    error: 0,
+                    unread: 0,
+                    working: 0,
+                    total: 1,
+                  ),
+                  items: const [
+                    MobileSummaryItem(
+                      threadId: 'th-remote',
+                      projectId: 'proj-b',
+                      projectName: 'RemoteApp',
+                      title: '远端审批会话',
+                      updatedAt: '2026-11-30T08:05:00.000Z',
+                      status: MobileThreadStatus.waitingApproval,
+                      pendingKind: MobileThreadPendingKind.approval,
+                      pendingPreview: '等待审批',
+                      unread: true,
+                      pinned: false,
+                      hostId: 'host-b',
+                      hostName: 'Mac Studio',
+                      badgeColor: MobileHostBadgeColor.green,
+                    ),
+                  ],
+                  truncated: false,
+                ),
+              );
+              return coordinator;
+            }),
+          ],
+          child: const PigcodeApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await coordinator.refreshComputer(desktopA.computerKey, force: true);
+      await tester.pumpAndSettle();
+
+      // Remote host badge renders on the summary row.
+      expect(
+        find.byKey(const ValueKey('summary-item-host-badge-host-b')),
+        findsOneWidget,
+      );
+
+      // Tap remote summary item -> opens Desktop A straight into Host B's th-remote!
+      await tester.tap(find.text('远端审批会话'));
+      await tester.pumpAndSettle();
+
+      final workspaceWidget = tester.widget<MobileWorkspace>(
+        find.byType(MobileWorkspace),
+      );
+      expect(
+        workspaceWidget.initialThreadRef,
+        const HostScopedId('host-b', 'th-remote'),
+      );
+      expect(
+        find.textContaining('来自远端主机 B 的审批内容', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('本地主机 A 消息', findRichText: true),
+        findsNothing,
+      );
+    },
+  );
+}
+
+class _TestComputers extends Computers {
+  _TestComputers(this._profiles);
+
+  final List<ComputerProfile> _profiles;
+
+  @override
+  Future<List<ComputerProfile>> build() async {
+    identity = await NoiseIdentity.create(List<int>.filled(32, 7));
+    deviceId = await publicKeyFingerprint(identity.publicKey);
+    deviceNumber = deviceId.substring(0, 8).toUpperCase();
+    return _profiles;
+  }
+}
+
+class _TestReminderBridge extends MobileReminderBridge {
+  _TestReminderBridge({this.pendingTap});
+
+  MobileReminder? pendingTap;
+  final List<({String? computerId, String? threadId})> visibleCalls = [];
+
+  @override
+  void watch({VoidCallback? onTap, VoidCallback? onSettingsChanged}) {}
+
+  @override
+  Future<MobileReminder?> takeTap() async {
+    final tap = pendingTap;
+    pendingTap = null;
+    return tap;
+  }
+
+  @override
+  Future<MobileReminderSettings> settings() async =>
+      const MobileReminderSettings(
+        enabled: true,
+        permission: MobileReminderPermission.granted,
+      );
+
+  @override
+  Future<void> setVisible(String? computerId, String? threadId) async {
+    visibleCalls.add((computerId: computerId, threadId: threadId));
+  }
+}
+
+class _FakeAppHostRpc implements HostRequests {
+  _FakeAppHostRpc({required this.catalog});
+
+  final MobileHostCatalog catalog;
+  final _notifications = StreamController<Map<String, dynamic>>.broadcast();
+
+  @override
+  Stream<Map<String, dynamic>> get notifications => _notifications.stream;
+
+  Future<void> dispose() => _notifications.close();
+
+  @override
+  Future<Object?> call(String method, Map<String, Object?> params) async {
+    if (method == MobileHostsMethods.list) {
+      return catalog.toJson();
+    }
+    if (method == MobileHostsMethods.subscribe) {
+      return const {'subscribed': true};
+    }
+    if (method == MobileHostsMethods.rpc) {
+      final hostId = params['hostId'] as String;
+      final innerMethod = params['method'] as String;
+      final innerParams =
+          (params['params'] as Map<Object?, Object?>?)
+              ?.cast<String, Object?>() ??
+          const <String, Object?>{};
+      return _handleHost(hostId, innerMethod, innerParams);
+    }
+    return _handleHost(localHostId, method, params);
+  }
+
+  Future<Object?> _handleHost(
+    String hostId,
+    String method,
+    Map<String, Object?> params,
+  ) async {
+    switch (method) {
+      case MobileSidebarMethods.projectList:
+        final offset = (params['offset'] as int?) ?? 0;
+        if (offset > 0) return const <Object>[];
+        return hostId == localHostId
+            ? [
+                const MobileProjectSummary(
+                  id: 'proj-a',
+                  name: 'LocalApp',
+                ).toJson(),
+              ]
+            : [
+                const MobileProjectSummary(
+                  id: 'proj-b',
+                  name: 'RemoteApp',
+                ).toJson(),
+              ];
+      case MobileSidebarMethods.threadList:
+        final offset = (params['offset'] as int?) ?? 0;
+        if (offset > 0) return const <Object>[];
+        return hostId == localHostId
+            ? [
+                const MobileThreadSummary(
+                  id: 'th-local',
+                  projectId: 'proj-a',
+                  title: '本地会话',
+                  updatedAt: '2026-11-30T08:00:00.000Z',
+                  archived: false,
+                  pinned: false,
+                  status: MobileThreadStatus.completed,
+                  unread: false,
+                ).toJson(),
+              ]
+            : [
+                const MobileThreadSummary(
+                  id: 'th-remote',
+                  projectId: 'proj-b',
+                  title: '远端审批会话',
+                  updatedAt: '2026-11-30T08:05:00.000Z',
+                  archived: false,
+                  pinned: false,
+                  status: MobileThreadStatus.waitingApproval,
+                  unread: true,
+                ).toJson(),
+              ];
+      case MobileSidebarMethods.subscribe:
+        return const <String, dynamic>{};
+      case MobileTimelineMethods.subscribe:
+        final text = hostId == localHostId ? '本地主机 A 消息' : '来自远端主机 B 的审批内容';
+        return {
+          'page': {
+            'events': [
+              {
+                'seq': 1,
+                'kind': 'message.assistant',
+                'createdAt': '2026-11-30T08:05:00.000Z',
+                'text': text,
+              },
+            ],
+            'through': 1,
+            'nextBefore': null,
+          },
+          'live': null,
+        };
+      case MobileTimelineMethods.unsubscribe:
+        return const <String, dynamic>{};
+      default:
+        return const <String, Object?>{};
+    }
+  }
+}
+
+class _FakeMultiHostAppConnection implements MobileConnection {
+  _FakeMultiHostAppConnection({required this.computer})
+    : _rpc = _FakeAppHostRpc(
+        catalog: MobileHostCatalog(
+          defaultTargetHostId: localHostId,
+          hosts: const [
+            MobileHostDescriptor(
+              id: localHostId,
+              name: 'Desktop A',
+              kind: MobileHostKind.local,
+              badgeColor: MobileHostBadgeColor.blue,
+              status: MobileHostStatus.connected,
+              proxySupported: true,
+            ),
+            MobileHostDescriptor(
+              id: 'host-b',
+              name: 'Mac Studio',
+              kind: MobileHostKind.desktop,
+              badgeColor: MobileHostBadgeColor.green,
+              status: MobileHostStatus.connected,
+              proxySupported: true,
+            ),
+          ],
+        ),
+      ) {
+    hosts = MobileHostsClient(_rpc, supported: true);
+  }
+
+  @override
+  final ComputerProfile computer;
+  final _FakeAppHostRpc _rpc;
+  final _done = Completer<void>();
+  final Map<String, MobileHostScope> _scopes = {};
+
+  @override
+  late final MobileHostsClient hosts;
+
+  @override
+  String get computerName => computer.name;
+  @override
+  String get computerId => '';
+  @override
+  String get deviceId => 'device-test';
+  @override
+  bool get isDirect => false;
+  @override
+  bool get revoked => false;
+  @override
+  Future<void> get done => _done.future;
+  @override
+  bool get supportsSidebar => true;
+  @override
+  bool get supportsSidebarCommands => true;
+  @override
+  bool get supportsTimeline => true;
+  @override
+  bool get supportsRunCommands => false;
+  @override
+  bool get supportsRequestCommands => false;
+  @override
+  bool get supportsDraftCommands => false;
+  @override
+  bool get supportsQueueCommands => false;
+  @override
+  bool get supportsTimelineResume => false;
+  @override
+  bool get supportsRunChanges => false;
+  @override
+  bool get supportsComposerControls => false;
+  @override
+  bool get supportsComposerMentions => false;
+  @override
+  bool get supportsAttachments => false;
+  @override
+  bool get supportsWorkbenchRead => false;
+  @override
+  bool get supportsWorkbenchWrite => false;
+  @override
+  bool get supportsPreviewTunnel => false;
+  @override
+  bool get supportsTerminal => false;
+  @override
+  bool get supportsProjectManage => false;
+  @override
+  bool get supportsProjectWorktrees => false;
+  @override
+  bool get supportsAgentManage => false;
+  @override
+  bool get supportsScheduleManage => false;
+  @override
+  bool get supportsPluginManage => false;
+  @override
+  bool get supportsComputerSummary => false;
+  @override
+  bool get supportsHostProxy => true;
+
+  @override
+  MobileHostScope forHost(String hostId) => _scopes.putIfAbsent(
+    hostId,
+    () => MobileHostScope(
+      hostId: hostId,
+      rootRpc: _rpc,
+      computerName: hostId == localHostId ? 'Desktop A' : 'Mac Studio',
+      supportsRunCommands: false,
+      supportsRequestCommands: false,
+      supportsDraftCommands: false,
+      supportsQueueCommands: false,
+      supportsTimelineResume: false,
+      supportsRunChanges: false,
+      supportsComposerControls: false,
+      supportsComposerMentions: false,
+      supportsAttachments: false,
+      supportsWorkbenchRead: false,
+      supportsWorkbenchWrite: false,
+      supportsPreviewTunnel: false,
+      supportsTerminal: false,
+      supportsProjectManage: false,
+      supportsProjectWorktrees: false,
+      supportsAgentManage: false,
+      supportsScheduleManage: false,
+      supportsPluginManage: false,
+      supportsComputerSummary: false,
+    ),
+  );
+
+  @override
+  Future<MobileSidebar> openSidebar() => forHost(localHostId).openSidebar();
+
+  @override
+  Future<MobileTimeline> openTimeline(
+    String threadId, {
+    TimelineSnapshot? resumeFrom,
+  }) => forHost(localHostId).openTimeline(threadId, resumeFrom: resumeFrom);
+
+  @override
+  Future<void> disposeHost(String hostId) async {
+    await _scopes.remove(hostId)?.dispose();
+  }
+
+  @override
+  Future<void> reportReminderSettings(MobileReminderSettings settings) async {}
+
+  @override
+  Future<void> close() async => dispose();
+
+  Future<void> dispose() async {
+    for (final scope in _scopes.values) {
+      await scope.dispose();
+    }
+    _scopes.clear();
+    await hosts.dispose();
+    await _rpc.dispose();
+    if (!_done.isCompleted) _done.complete();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _TestJournalCommand implements JournalCommand {

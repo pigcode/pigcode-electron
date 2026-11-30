@@ -17,6 +17,7 @@ import 'attachments/image_compressor.dart';
 import 'computer_reconnect.dart';
 import 'computers.dart';
 import 'computers_hub.dart';
+import 'host_scoped_id.dart';
 import 'local_drafts.dart';
 import 'mobile_glass.dart';
 import 'multi_computer_summary.dart';
@@ -111,12 +112,14 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
   bool _openingReminder = false;
   final _openedReminders = <(String, String)>{};
   String? _computerId;
-  String? _visibleThreadId;
+  HostScopedId? _visibleThreadRef;
   SidebarSnapshot? _activeSidebar;
+  bool _activeSidebarIsLive = false;
   String? _activeThreadId;
   bool _activeDraftOpen = false;
   ShareNavigationRequest? _openShareTarget;
   OpenThreadRequest? _openThreadRequest;
+  HostScopedId? _openThreadTargetRef;
   DraftHostTransfer? _openDraftTransfer;
   int _openThreadSeq = 0;
   LiveShareInjection? _liveShare;
@@ -194,11 +197,17 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
 
   void _syncActiveCoordinatorState() {
     final key = _selected;
+    final connected = _session?.connection != null;
+    final sidebar = key == null
+        ? null
+        : connected
+        ? (_activeSidebarIsLive ? _activeSidebar : null)
+        : (_activeSidebar ?? _cachedSidebars[key]);
     _coordinator.setActiveComputer(
       computerKey: key,
-      connected: _session?.connection != null,
+      connected: connected,
       status: _session?.status,
-      sidebar: key == null ? null : (_activeSidebar ?? _cachedSidebars[key]),
+      sidebar: sidebar,
     );
   }
 
@@ -290,9 +299,11 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
           _showWorkspace(false);
           setState(() => _feedback = '这条通知对应的电脑已不在配对列表中。');
         } else if (_selected == computer.computerKey) {
+          final targetRef = reminderTargetThread(reminder);
           setState(() {
-            if (_visibleThreadId != reminder.threadId) _visibleThreadId = null;
+            if (_visibleThreadRef != targetRef) _visibleThreadRef = null;
             _openReminder = reminder;
+            _openThreadTargetRef = targetRef;
           });
           _showWorkspace(true);
           final session = _session;
@@ -349,9 +360,9 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
     final visible = _foreground && _workspaceOpen;
     unawaited(
       _reminders
-          .setVisible(
+          .setVisibleScoped(
             visible ? _computerId : null,
-            visible ? _visibleThreadId : null,
+            visible ? _visibleThreadRef : null,
           )
           .catchError((Object _) {}),
     );
@@ -602,7 +613,12 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
             }
           } else {
             setState(() {
+              _openReminder = null;
               _openShareTarget = nav;
+              _openThreadTargetRef =
+                  selection.isNewThread || selection.threadId == null
+                  ? null
+                  : HostScopedId.parseWireThreadId(selection.threadId!);
               _workspaceOpen = true;
             });
             _syncVisibleThread();
@@ -648,6 +664,9 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
         unawaited(_confirmedRevocation(computer));
       } else {
         final activeConn = session.connection;
+        if (activeConn == null) {
+          _activeSidebarIsLive = false;
+        }
         if (activeConn != null &&
             !listEquals(activeConn.computer.lanAddresses, savedLan)) {
           savedLan = activeConn.computer.lanAddresses;
@@ -670,9 +689,19 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
       _openReminder = reminder;
       _openShareTarget = shareTarget;
       _openThreadRequest = openThreadRequest;
+      _openThreadTargetRef = reminder != null
+          ? reminderTargetThread(reminder)
+          : (openThreadRequest != null
+                ? HostScopedId.parseWireThreadId(openThreadRequest.threadId)
+                : (shareTarget != null &&
+                          !shareTarget.openDraft &&
+                          shareTarget.threadId != null
+                      ? HostScopedId.parseWireThreadId(shareTarget.threadId!)
+                      : null));
       _openDraftTransfer = openDraftTransfer;
       _liveShare = null;
       _activeSidebar = _cachedSidebars[computer.computerKey];
+      _activeSidebarIsLive = false;
       _activeThreadId =
           shareTarget?.openDraft == true || openDraftTransfer != null
           ? null
@@ -680,7 +709,7 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
       _activeDraftOpen =
           shareTarget?.openDraft == true || openDraftTransfer != null;
       _computerId = null;
-      _visibleThreadId = null;
+      _visibleThreadRef = null;
       _workspaceOpen = openWorkspace;
       _initialMenuOpenComputerKey = keepMenuOpen ? computer.computerKey : null;
       _feedback = null;
@@ -707,15 +736,18 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
 
   void _openInboxItem(CrossComputerInboxItem inboxItem) {
     if (_working) return;
+    final targetRef = inboxItem.threadRef;
     final req = (
       id: ++_openThreadSeq,
-      threadId: inboxItem.item.threadId,
+      threadId: targetRef.wireThreadId,
       title: inboxItem.item.title,
       projectId: inboxItem.item.projectId,
     );
     if (_selected == inboxItem.computer.computerKey) {
       setState(() {
+        _openReminder = null;
         _openThreadRequest = req;
+        _openThreadTargetRef = targetRef;
         _workspaceOpen = true;
       });
       _syncVisibleThread();
@@ -757,8 +789,9 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
       _workspaceOpen = false;
       _cache = null;
       _openReminder = null;
+      _openThreadTargetRef = null;
       _computerId = null;
-      _visibleThreadId = null;
+      _visibleThreadRef = null;
       _updatingRelay = existing != null;
       _verification = null;
       _feedback = null;
@@ -852,12 +885,14 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
       _openReminder = null;
       _openShareTarget = null;
       _openThreadRequest = null;
+      _openThreadTargetRef = null;
       _liveShare = null;
       _activeSidebar = null;
+      _activeSidebarIsLive = false;
       _activeThreadId = null;
       _activeDraftOpen = false;
       _computerId = null;
-      _visibleThreadId = null;
+      _visibleThreadRef = null;
       _workspaceOpen = false;
     });
     _syncActiveCoordinatorState();
@@ -1049,6 +1084,7 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
           computer: profile,
           deviceId: ref.read(computersProvider.notifier).deviceId,
           cache: _cache,
+          initialThreadRef: _openThreadTargetRef,
           openReminder: _openReminder,
           openShareTarget: _openShareTarget,
           openThreadRequest: _openThreadRequest,
@@ -1085,8 +1121,8 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
             _showWorkspace(false);
             unawaited(_scan());
           },
-          onVisibleThread: (id) {
-            _visibleThreadId = id;
+          onVisibleThreadScoped: (threadRef) {
+            _visibleThreadRef = threadRef;
             _syncVisibleThread();
           },
           onActiveTargetChanged: (target) {
@@ -1096,6 +1132,8 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
           },
           onSidebarChanged: (snapshot) {
             _activeSidebar = snapshot;
+            _activeSidebarIsLive =
+                _session?.connection != null && snapshot != null;
             if (_selected case final key?) {
               _cachedSidebars[key] = snapshot;
             }

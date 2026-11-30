@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
+import 'host_scoped_id.dart';
 import 'offline_cache.dart';
 
 enum ComputerSummarySyncState { idle, syncing, error, revoked }
@@ -84,6 +85,15 @@ final class CrossComputerInboxItem {
   final bool computerOnline;
   final bool isActiveComputer;
   final RelayComputerState? relayState;
+
+  /// 解析该汇总条目指向的主机作用域会话标识（含远端主机的 `hostId`）。
+  HostScopedId get threadRef {
+    final hostId = item.hostId;
+    if (hostId != null && hostId.isNotEmpty) {
+      return HostScopedId(hostId, item.threadId);
+    }
+    return HostScopedId.parseWireThreadId(item.threadId);
+  }
 
   int get urgencyRank {
     if (item.isAttention) return 0;
@@ -169,6 +179,9 @@ class MultiComputerCoordinator extends ChangeNotifier {
   final Queue<String> _queue = Queue<String>();
   final Map<String, List<Completer<void>>> _waiters = {};
   final Map<String, int> _probeGenerations = {};
+  final Map<String, MobileSummaryCounts> _lastLocalSidebarCounts = {};
+  final Map<String, SidebarSnapshot> _lastHandledSidebars = {};
+  final Set<String> _multiHostComputers = {};
 
   NoiseIdentity? _identity;
   String? _activeKey;
@@ -264,6 +277,8 @@ class MultiComputerCoordinator extends ChangeNotifier {
       if (timeCmp != 0) return timeCmp;
       final compCmp = a.computer.computerKey.compareTo(b.computer.computerKey);
       if (compCmp != 0) return compCmp;
+      final hostCmp = a.threadRef.hostId.compareTo(b.threadRef.hostId);
+      if (hostCmp != 0) return hostCmp;
       return a.item.threadId.compareTo(b.item.threadId);
     });
     return List<CrossComputerInboxItem>.unmodifiable(result);
@@ -285,6 +300,9 @@ class MultiComputerCoordinator extends ChangeNotifier {
       _loadedCacheKeys.remove(key);
       _inFlightKeys.remove(key);
       _queue.remove(key);
+      _lastLocalSidebarCounts.remove(key);
+      _lastHandledSidebars.remove(key);
+      _multiHostComputers.remove(key);
       _probeGenerations[key] = (_probeGenerations[key] ?? 0) + 1;
       _completeWaiters(key);
     }
@@ -343,6 +361,8 @@ class MultiComputerCoordinator extends ChangeNotifier {
     var changed = previousActive != computerKey;
 
     if (previousActive != null && previousActive != computerKey) {
+      // 切离该电脑后不再跟踪其旧的本地侧栏基线，避免后台探针更新摘要后切回时产生计数偏移。
+      _lastLocalSidebarCounts.remove(previousActive);
       final prev = _entries[previousActive];
       if (prev != null) {
         _entries[previousActive] = prev.copyWith(
@@ -364,21 +384,31 @@ class MultiComputerCoordinator extends ChangeNotifier {
       if (existing != null) {
         MobileComputerSummary? nextSummary = summary ?? existing.summary;
         if (summary == null && sidebar != null) {
-          final derived = _summaryFromSidebar(
-            existing.profile,
-            sidebar,
-            previous: existing.summary,
-          );
-          if (derived != null) {
-            nextSummary = derived;
-            unawaited(
-              cacheStore
-                  .open(computerKey)
-                  .saveSummary(derived)
-                  .catchError((Object _) {}),
-            );
+          if (!identical(_lastHandledSidebars[computerKey], sidebar)) {
+            _lastHandledSidebars[computerKey] = sidebar;
+            final isStaleSidebar =
+                existing.summary != null &&
+                existing.summary!.syncedAt.isAfter(sidebar.syncedAt);
+            if (!isStaleSidebar) {
+              final derived = _summaryFromSidebar(
+                existing.profile,
+                sidebar,
+                previous: existing.summary,
+              );
+              if (derived != null) {
+                nextSummary = derived;
+                unawaited(
+                  cacheStore
+                      .open(computerKey)
+                      .saveSummary(derived)
+                      .catchError((Object _) {}),
+                );
+              }
+            }
           }
         } else if (summary != null) {
+          _lastLocalSidebarCounts.remove(computerKey);
+          _trackMultiHostHint(computerKey, summary);
           unawaited(
             cacheStore
                 .open(computerKey)
@@ -409,10 +439,12 @@ class MultiComputerCoordinator extends ChangeNotifier {
   }
 
   /// 更新当前已连接电脑通过主连接拉取到的带 `pendingPreview` 的完整摘要。
+  /// 保留当前活跃电脑已知的本地侧栏基线计数，确保本地运行中会话随后结束时不会虚增远端 `working`。
   void recordActiveSummary(String computerKey, MobileComputerSummary summary) {
     if (_disposed || _activeKey != computerKey) return;
     final existing = _entries[computerKey];
     if (existing == null) return;
+    _trackMultiHostHint(computerKey, summary);
     _entries[computerKey] = existing.copyWith(
       summary: summary,
       syncState: ComputerSummarySyncState.idle,
@@ -479,10 +511,16 @@ class MultiComputerCoordinator extends ChangeNotifier {
     try {
       final cache = cacheStore.open(key);
       var summary = await cache.readSummary();
+      MobileSummaryCounts? cachedLocalCounts;
       if (summary == null) {
         final sidebar = await cache.readSidebar();
         if (sidebar != null) {
-          summary = _summaryFromSidebar(profile, sidebar);
+          summary = summarizeSidebarSnapshot(
+            computerId: _fallbackComputerId(profile),
+            computerName: profile.name,
+            snapshot: sidebar,
+          );
+          cachedLocalCounts = summary.counts;
         }
       }
       if (_disposed || summary == null) return;
@@ -492,6 +530,12 @@ class MultiComputerCoordinator extends ChangeNotifier {
           !summary.syncedAt.isAfter(existing.summary!.syncedAt)) {
         return;
       }
+      if (cachedLocalCounts != null && key == _activeKey) {
+        _lastLocalSidebarCounts[key] = cachedLocalCounts;
+      } else {
+        _lastLocalSidebarCounts.remove(key);
+      }
+      _trackMultiHostHint(key, summary);
       _entries[key] = existing.copyWith(summary: summary);
       notifyListeners();
     } catch (_) {
@@ -665,6 +709,8 @@ class MultiComputerCoordinator extends ChangeNotifier {
       }
       final current = _entries[key];
       if (current == null) return;
+      _lastLocalSidebarCounts.remove(key);
+      _trackMultiHostHint(key, summary);
       _entries[key] = current.copyWith(
         summary: summary,
         syncState: ComputerSummarySyncState.idle,
@@ -734,46 +780,205 @@ class MultiComputerCoordinator extends ChangeNotifier {
       computerName: profile.name,
       snapshot: snapshot,
     );
-    if (previous == null || previous.items.isEmpty) return base;
-    // 若先前主连接曾拉取到同会话的 pendingPreview，在侧栏快照即时更新时尽量保留预览，
-    // 待下一次主连接摘要刷新覆盖。
-    final previews = <String, String>{};
+    final prevLocalCounts = _lastLocalSidebarCounts[profile.computerKey];
+    _lastLocalSidebarCounts[profile.computerKey] = base.counts;
+
+    if (previous == null) return base;
+
+    // 区分本地与远端主机条目，避免本地侧栏快照刷新覆盖主连接拉取到的远端主机摘要和徽章。
+    final prevLocalItems = <MobileSummaryItem>[];
+    final prevRemoteItems = <MobileSummaryItem>[];
+    final previews = <HostScopedId, String>{};
+    ({String hostId, String? hostName, MobileHostBadgeColor? badgeColor})?
+    prevLocalMeta;
+
     for (final item in previous.items) {
+      final isRemote = item.hostId != null && item.hostId != localHostId;
+      if (isRemote) {
+        prevRemoteItems.add(item);
+      } else {
+        prevLocalItems.add(item);
+        if (prevLocalMeta == null && item.hostId != null) {
+          prevLocalMeta = (
+            hostId: item.hostId!,
+            hostName: item.hostName,
+            badgeColor: item.badgeColor,
+          );
+        }
+      }
       final preview = item.pendingPreview;
       if (item.isAttention && preview != null) {
-        previews[item.threadId] = preview;
+        previews[HostScopedId(item.hostId ?? localHostId, item.threadId)] =
+            preview;
       }
     }
-    if (previews.isEmpty) return base;
+
+    final enrichedLocalItems = base.items
+        .map((item) {
+          final ref = HostScopedId(item.hostId ?? localHostId, item.threadId);
+          final nextPreview = item.isAttention && item.pendingPreview == null
+              ? previews[ref]
+              : item.pendingPreview;
+          final nextHostId = item.hostId ?? prevLocalMeta?.hostId;
+          final nextHostName = item.hostName ?? prevLocalMeta?.hostName;
+          final nextBadgeColor = item.badgeColor ?? prevLocalMeta?.badgeColor;
+          if (nextPreview == item.pendingPreview &&
+              nextHostId == item.hostId &&
+              nextHostName == item.hostName &&
+              nextBadgeColor == item.badgeColor) {
+            return item;
+          }
+          return MobileSummaryItem(
+            threadId: item.threadId,
+            projectId: item.projectId,
+            projectName: item.projectName,
+            title: item.title,
+            updatedAt: item.updatedAt,
+            status: item.status,
+            pendingKind: item.pendingKind,
+            pendingPreview: nextPreview,
+            unread: item.unread,
+            pinned: item.pinned,
+            agentName: item.agentName,
+            hostId: nextHostId,
+            hostName: nextHostName,
+            badgeColor: nextBadgeColor,
+          );
+        })
+        .toList(growable: false);
+
+    final hasMultiHostMeta =
+        prevRemoteItems.isNotEmpty ||
+        prevLocalMeta != null ||
+        _multiHostComputers.contains(profile.computerKey);
+    if (!hasMultiHostMeta) {
+      return MobileComputerSummary(
+        computerId: base.computerId,
+        computerName: base.computerName,
+        syncedAt: base.syncedAt,
+        counts: base.counts,
+        truncated: base.truncated,
+        items: enrichedLocalItems,
+      );
+    }
+
+    final mergedItems = <MobileSummaryItem>[
+      ...enrichedLocalItems,
+      ...prevRemoteItems,
+    ]..sort(_compareSummaryItems);
+    final truncated =
+        previous.truncated ||
+        base.truncated ||
+        mergedItems.length > mobileSummaryMaxItems;
+    final cappedItems = mergedItems.length > mobileSummaryMaxItems
+        ? mergedItems.take(mobileSummaryMaxItems).toList(growable: false)
+        : mergedItems;
+
+    final prevLocalAttention = prevLocalItems
+        .where((i) => i.isAttention)
+        .length;
+    final prevLocalError = prevLocalItems.where((i) => i.isError).length;
+    final prevLocalUnread = prevLocalItems.where((i) => i.isUnread).length;
+    final prevRemoteAttention = prevRemoteItems
+        .where((i) => i.isAttention)
+        .length;
+    final prevRemoteError = prevRemoteItems.where((i) => i.isError).length;
+    final prevRemoteUnread = prevRemoteItems.where((i) => i.isUnread).length;
+
+    final baselineLocalAttention =
+        previous.truncated &&
+            prevLocalCounts != null &&
+            prevLocalCounts.attention > prevLocalAttention
+        ? prevLocalCounts.attention
+        : prevLocalAttention;
+    final baselineLocalError =
+        previous.truncated &&
+            prevLocalCounts != null &&
+            prevLocalCounts.error > prevLocalError
+        ? prevLocalCounts.error
+        : prevLocalError;
+    final baselineLocalUnread =
+        previous.truncated &&
+            prevLocalCounts != null &&
+            prevLocalCounts.unread > prevLocalUnread
+        ? prevLocalCounts.unread
+        : prevLocalUnread;
+
+    final diffAttention = previous.counts.attention - baselineLocalAttention;
+    final remoteAttention = diffAttention > prevRemoteAttention
+        ? diffAttention
+        : prevRemoteAttention;
+    final diffError = previous.counts.error - baselineLocalError;
+    final remoteError = diffError > prevRemoteError
+        ? diffError
+        : prevRemoteError;
+    final diffUnread = previous.counts.unread - baselineLocalUnread;
+    final remoteUnread = diffUnread > prevRemoteUnread
+        ? diffUnread
+        : prevRemoteUnread;
+    final baselineLocalWorking =
+        prevLocalCounts?.working ?? base.counts.working;
+    final remoteWorking = (previous.counts.working - baselineLocalWorking)
+        .clamp(0, previous.counts.working);
+    final baselineLocalTotal = prevLocalCounts?.total ?? base.counts.total;
+    final minRemoteTotal =
+        remoteAttention + remoteError + remoteUnread + remoteWorking;
+    final derivedRemoteTotal = (previous.counts.total - baselineLocalTotal)
+        .clamp(0, previous.counts.total);
+    final remoteTotal = derivedRemoteTotal > minRemoteTotal
+        ? derivedRemoteTotal
+        : minRemoteTotal;
+
+    final syncedAt = base.syncedAt.isAfter(previous.syncedAt)
+        ? base.syncedAt
+        : previous.syncedAt;
+
     return MobileComputerSummary(
       computerId: base.computerId,
       computerName: base.computerName,
-      syncedAt: base.syncedAt,
-      counts: base.counts,
-      truncated: base.truncated,
-      items: base.items
-          .map(
-            (item) =>
-                item.isAttention &&
-                    item.pendingPreview == null &&
-                    previews.containsKey(item.threadId)
-                ? MobileSummaryItem(
-                    threadId: item.threadId,
-                    projectId: item.projectId,
-                    projectName: item.projectName,
-                    title: item.title,
-                    updatedAt: item.updatedAt,
-                    status: item.status,
-                    pendingKind: item.pendingKind,
-                    pendingPreview: previews[item.threadId],
-                    unread: item.unread,
-                    pinned: item.pinned,
-                    agentName: item.agentName,
-                  )
-                : item,
-          )
-          .toList(growable: false),
+      syncedAt: syncedAt,
+      counts: MobileSummaryCounts(
+        attention: base.counts.attention + remoteAttention,
+        error: base.counts.error + remoteError,
+        unread: base.counts.unread + remoteUnread,
+        working: base.counts.working + remoteWorking,
+        total: base.counts.total + remoteTotal,
+      ),
+      truncated: truncated,
+      items: cappedItems,
     );
+  }
+
+  static int _summaryItemUrgencyRank(MobileSummaryItem item) {
+    if (item.isAttention) return 0;
+    if (item.isError) return 1;
+    return 2;
+  }
+
+  static int _compareSummaryItems(MobileSummaryItem a, MobileSummaryItem b) {
+    final rankCmp = _summaryItemUrgencyRank(
+      a,
+    ).compareTo(_summaryItemUrgencyRank(b));
+    if (rankCmp != 0) return rankCmp;
+    final timeA = DateTime.tryParse(a.updatedAt)?.toUtc();
+    final timeB = DateTime.tryParse(b.updatedAt)?.toUtc();
+    final timeCmp = timeA != null && timeB != null
+        ? timeB.compareTo(timeA)
+        : b.updatedAt.compareTo(a.updatedAt);
+    if (timeCmp != 0) return timeCmp;
+    final hostCmp = (a.hostId ?? localHostId).compareTo(
+      b.hostId ?? localHostId,
+    );
+    if (hostCmp != 0) return hostCmp;
+    return a.threadId.compareTo(b.threadId);
+  }
+
+  void _trackMultiHostHint(String key, MobileComputerSummary summary) {
+    if (summary.items.any((item) => item.hostId != null)) {
+      _multiHostComputers.add(key);
+    } else if (summary.items.isNotEmpty) {
+      _multiHostComputers.remove(key);
+    }
   }
 
   /// 当本机仅从离线缓存派生摘要而尚无 SHA-256 `computerId` 时，基于公钥字节构造确定性 64 位十六进制占位。
@@ -811,6 +1016,9 @@ class MultiComputerCoordinator extends ChangeNotifier {
       _completeWaiters(key);
     }
     _queue.clear();
+    _lastLocalSidebarCounts.clear();
+    _lastHandledSidebars.clear();
+    _multiHostComputers.clear();
     super.dispose();
   }
 }

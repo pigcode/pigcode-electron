@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 import 'package:pigcode_mobile/app_theme.dart';
+import 'package:pigcode_mobile/manage/host_scope_bar.dart';
 import 'package:pigcode_mobile/manage/manage_utils.dart';
 import 'package:pigcode_mobile/manage/schedule_editor_screen.dart';
 import 'package:pigcode_mobile/manage/schedule_manage_screen.dart';
@@ -915,4 +916,332 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'ScheduleManageScreen switches to Host B to load/create schedules and scope run threads, and blocks offline/legacy hosts',
+    (tester) async {
+      const hostA = MobileHostDescriptor(
+        id: localHostId,
+        name: 'MacBook Pro',
+        kind: MobileHostKind.local,
+        badgeColor: MobileHostBadgeColor.blue,
+        status: MobileHostStatus.connected,
+        proxySupported: true,
+      );
+      const hostB = MobileHostDescriptor(
+        id: 'host-b',
+        name: 'Mac Studio',
+        kind: MobileHostKind.desktop,
+        badgeColor: MobileHostBadgeColor.green,
+        status: MobileHostStatus.connected,
+        proxySupported: true,
+      );
+      const hostCOffline = MobileHostDescriptor(
+        id: 'host-c',
+        name: 'Linux Rig',
+        kind: MobileHostKind.headless,
+        badgeColor: MobileHostBadgeColor.amber,
+        status: MobileHostStatus.offline,
+        proxySupported: true,
+      );
+      const hostDLegacy = MobileHostDescriptor(
+        id: 'host-d',
+        name: 'Old Mini',
+        kind: MobileHostKind.desktop,
+        badgeColor: MobileHostBadgeColor.slate,
+        status: MobileHostStatus.connected,
+        proxySupported: false,
+      );
+
+      final rpcA = _ScheduleManageHost();
+      final rpcB = _ScheduleManageHost(
+        projects: const [
+          MobileManagedProject(
+            id: 'pr_b1',
+            name: 'StudioRepo',
+            displayPath: '~/studio/repo',
+            createdAt: '2026-11-28T00:00:00.000Z',
+            threadCount: 1,
+          ),
+        ],
+        schedules: [
+          {
+            'id': 'sch_b1',
+            'target': {
+              'kind': 'project',
+              'projectId': 'pr_b1',
+              'execution': {'permissionMode': 'full-access'},
+            },
+            'projectName': 'StudioRepo',
+            'threadTitle': null,
+            'title': '远端夜间构建',
+            'prompt': '检查远端构建产物',
+            'rule': {'kind': 'daily', 'time': '03:00'},
+            'endsAt': null,
+            'enabled': true,
+            'status': 'active',
+            'nextRunAt': '2026-11-28T03:00:00.000Z',
+            'lastRunAt': '2026-11-27T03:00:00.000Z',
+            'lastRunId': 'run_b1',
+            'runCount': 1,
+            'createdAt': '2026-11-20T00:00:00.000Z',
+            'updatedAt': '2026-11-27T03:00:00.000Z',
+          },
+        ],
+        runsBySchedule: {
+          'sch_b1': [
+            {
+              'id': 'run_b1',
+              'scheduleId': 'sch_b1',
+              'source': 'schedule',
+              'status': 'succeeded',
+              'threadId': 'th_remote_run',
+              'runId': 'r_b1',
+              'error': null,
+              'triggeredAt': '2026-11-27T03:00:00.000Z',
+              'finishedAt': '2026-11-27T03:01:00.000Z',
+            },
+          ],
+        },
+      );
+      final conn = _MultiHostScheduleConnection({
+        localHostId: rpcA,
+        'host-b': rpcB,
+      });
+      final connNotifier = ValueNotifier<MobileConnection?>(conn);
+      final hostsNotifier = ValueNotifier<MobileHostCatalog?>(
+        MobileHostCatalog(
+          defaultTargetHostId: localHostId,
+          hosts: [hostA, hostB, hostCOffline, hostDLegacy],
+        ),
+      );
+      addTearDown(connNotifier.dispose);
+      addTearDown(hostsNotifier.dispose);
+
+      String? openedWireThreadId;
+      await tester.pumpWidget(
+        _wrap(
+          ScheduleManageScreen(
+            connectionListenable: connNotifier,
+            hostsListenable: hostsNotifier,
+            onOpenThread: (threadId) => openedWireThreadId = threadId,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(HostScopeBar.barKey), findsOneWidget);
+      expect(find.text('晨会总结'), findsOneWidget);
+
+      // Switch to Host B -> loads Host B schedules.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-b')));
+      await tester.pumpAndSettle();
+      expect(find.text('远端夜间构建'), findsOneWidget);
+      expect(find.text('晨会总结'), findsNothing);
+
+      // Create new schedule on Host B -> routes to Host B with Host B projectId.
+      rpcA.calls.clear();
+      rpcB.calls.clear();
+      await tester.tap(find.byKey(ScheduleManageScreen.createButtonKey));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(ScheduleEditorScreen.titleInputKey),
+        '远端健康检查',
+      );
+      await tester.enterText(
+        find.byKey(ScheduleEditorScreen.promptInputKey),
+        '检查磁盘和进程状态',
+      );
+      await tester.tap(find.byKey(ScheduleEditorScreen.saveButtonKey));
+      await tester.pumpAndSettle();
+      expect(
+        rpcB.calls.any(
+          (c) =>
+              c.method == MobileScheduleMethods.create &&
+              c.params['projectId'] == 'pr_b1' &&
+              c.params['title'] == '远端健康检查',
+        ),
+        isTrue,
+      );
+      expect(
+        rpcA.calls.any((c) => c.method == MobileScheduleMethods.create),
+        isFalse,
+      );
+
+      // Open runs sheet for Host B schedule and tap thread -> emits host-scoped wireThreadId.
+      ScaffoldMessenger.of(
+        tester.element(find.byType(ScheduleManageScreen)),
+      ).clearSnackBars();
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(ScheduleManageScreen.runsKey('sch_b1')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ScheduleManageScreen.runsKey('sch_b1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ScheduleRunsSheet.openThreadKey('run_b1')));
+      await tester.pumpAndSettle();
+      expect(openedWireThreadId, 'host:host-b:th_remote_run');
+
+      // Switch to offline Host C -> notice card + create disabled.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-c')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(HostUnavailableNoticeCard.cardKey), findsOneWidget);
+      expect(find.text('主机「Linux Rig」当前离线'), findsOneWidget);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.byKey(ScheduleManageScreen.createButtonKey),
+            )
+            .onPressed,
+        isNull,
+      );
+
+      // Switch to legacy Host D -> upgrade notice + create disabled.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-d')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(HostUnavailableNoticeCard.cardKey), findsOneWidget);
+      expect(find.text('需更新远程主机「Old Mini」'), findsOneWidget);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.byKey(ScheduleManageScreen.createButtonKey),
+            )
+            .onPressed,
+        isNull,
+      );
+    },
+  );
+
+  testWidgets('initialHostId 已被移除并自动回退至本地主机时，不误用远端 initialProjects 且拉取本地项目列表', (
+    tester,
+  ) async {
+    const hostA = MobileHostDescriptor(
+      id: localHostId,
+      name: 'MacBook Pro',
+      kind: MobileHostKind.local,
+      badgeColor: MobileHostBadgeColor.blue,
+      status: MobileHostStatus.connected,
+      proxySupported: true,
+    );
+
+    final rpcA = _ScheduleManageHost(
+      schedules: const [],
+      projects: const [
+        MobileManagedProject(
+          id: 'pr_local_real',
+          name: '本地真实项目',
+          displayPath: '~/local/real',
+          createdAt: '2026-11-26T00:00:00.000Z',
+          threadCount: 0,
+        ),
+      ],
+    );
+    final conn = _MultiHostScheduleConnection({localHostId: rpcA});
+    final connNotifier = ValueNotifier<MobileConnection?>(conn);
+    final hostsNotifier = ValueNotifier<MobileHostCatalog?>(
+      MobileHostCatalog(defaultTargetHostId: localHostId, hosts: const [hostA]),
+    );
+    addTearDown(connNotifier.dispose);
+    addTearDown(hostsNotifier.dispose);
+
+    await tester.pumpWidget(
+      _wrap(
+        ScheduleManageScreen(
+          connectionListenable: connNotifier,
+          hostsListenable: hostsNotifier,
+          initialHostId: 'host-b',
+          initialProjects: const [
+            MobileProjectSummary(id: 'pr_remote_stale', name: '远端旧项目'),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      rpcA.calls.any((c) => c.method == MobileProjectMethods.list),
+      isTrue,
+    );
+    await tester.tap(find.byKey(ScheduleManageScreen.createButtonKey));
+    await tester.pumpAndSettle();
+    expect(find.text('本地真实项目'), findsWidgets);
+    expect(find.text('远端旧项目'), findsNothing);
+  });
+}
+
+class _ScopedScheduleProxyRpc implements HostRequests {
+  _ScopedScheduleProxyRpc(this.hostsById);
+
+  final Map<String, _ScheduleManageHost> hostsById;
+
+  @override
+  Stream<Map<String, dynamic>> get notifications => const Stream.empty();
+
+  @override
+  Future<Object?> call(String method, Map<String, Object?> params) {
+    if (method == MobileHostsMethods.rpc) {
+      final hostId = params['hostId'] as String;
+      final innerMethod = params['method'] as String;
+      final innerParams =
+          (params['params'] as Map<Object?, Object?>?)
+              ?.cast<String, Object?>() ??
+          const <String, Object?>{};
+      return hostsById[hostId]!.call(innerMethod, innerParams);
+    }
+    return hostsById[localHostId]!.call(method, params);
+  }
+}
+
+class _MultiHostScheduleConnection implements MobileConnection {
+  _MultiHostScheduleConnection(Map<String, _ScheduleManageHost> hostsById)
+    : _rootRpc = _ScopedScheduleProxyRpc(hostsById),
+      projects = MobileProjectManageClient(
+        hostsById[localHostId]!,
+        supportsProjectManage: true,
+      ),
+      agents = MobileAgentManageClient(
+        hostsById[localHostId]!,
+        supportsAgentManage: true,
+      ),
+      schedules = MobileScheduleManageClient(
+        hostsById[localHostId]!,
+        supportsScheduleManage: true,
+      );
+
+  final _ScopedScheduleProxyRpc _rootRpc;
+  final Map<String, MobileHostScope> _scopes = {};
+
+  @override
+  String get computerName => 'MacBook Pro';
+  @override
+  bool get supportsProjectManage => true;
+  @override
+  bool get supportsAgentManage => true;
+  @override
+  bool get supportsScheduleManage => true;
+  @override
+  bool get supportsSidebar => false;
+  @override
+  bool get supportsHostProxy => true;
+  @override
+  final MobileProjectManageClient projects;
+  @override
+  final MobileAgentManageClient agents;
+  @override
+  final MobileScheduleManageClient schedules;
+
+  @override
+  MobileHostScope forHost(String hostId) => _scopes.putIfAbsent(
+    hostId,
+    () => MobileHostScope(
+      hostId: hostId,
+      rootRpc: _rootRpc,
+      computerName: hostId == localHostId ? 'MacBook Pro' : 'Mac Studio',
+      supportsSidebar: false,
+    ),
+  );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

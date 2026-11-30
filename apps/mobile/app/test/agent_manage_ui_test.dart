@@ -4,6 +4,7 @@ import 'package:pigcode_client/pigcode_client.dart';
 import 'package:pigcode_mobile/app_theme.dart';
 import 'package:pigcode_mobile/manage/agent_instance_editor_screen.dart';
 import 'package:pigcode_mobile/manage/agent_manage_screen.dart';
+import 'package:pigcode_mobile/manage/host_scope_bar.dart';
 import 'package:pigcode_mobile/manage/manage_utils.dart';
 
 class _AgentManageHost implements HostRequests {
@@ -540,6 +541,348 @@ void main() {
       expect(find.text('Model 9'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'AgentManageScreen switches to Host B to load/toggle/create instances and blocks offline/legacy hosts',
+    (tester) async {
+      const hostA = MobileHostDescriptor(
+        id: localHostId,
+        name: 'MacBook Pro',
+        kind: MobileHostKind.local,
+        badgeColor: MobileHostBadgeColor.blue,
+        status: MobileHostStatus.connected,
+        proxySupported: true,
+      );
+      const hostB = MobileHostDescriptor(
+        id: 'host-b',
+        name: 'Mac Studio',
+        kind: MobileHostKind.desktop,
+        badgeColor: MobileHostBadgeColor.green,
+        status: MobileHostStatus.connected,
+        proxySupported: true,
+      );
+      const hostCOffline = MobileHostDescriptor(
+        id: 'host-c',
+        name: 'Linux Rig',
+        kind: MobileHostKind.headless,
+        badgeColor: MobileHostBadgeColor.amber,
+        status: MobileHostStatus.revoked,
+        proxySupported: true,
+      );
+      const hostDLegacy = MobileHostDescriptor(
+        id: 'host-d',
+        name: 'Old Mini',
+        kind: MobileHostKind.desktop,
+        badgeColor: MobileHostBadgeColor.slate,
+        status: MobileHostStatus.connected,
+        proxySupported: false,
+      );
+
+      final rpcA = _AgentManageHost();
+      final rpcB = _AgentManageHost()
+        ..instances = [
+          {
+            'instanceId': 'claude',
+            'agentId': 'claude',
+            'label': 'Claude Code',
+            'enabled': true,
+            'isDefault': true,
+            'values': <String, dynamic>{},
+          },
+          {
+            'instanceId': 'claude-remote',
+            'agentId': 'claude',
+            'label': '远端算力号',
+            'enabled': true,
+            'isDefault': false,
+            'values': <String, dynamic>{},
+          },
+        ];
+      final conn = _MultiHostAgentConnection({
+        localHostId: rpcA,
+        'host-b': rpcB,
+      });
+      final connNotifier = ValueNotifier<MobileConnection?>(conn);
+      final hostsNotifier = ValueNotifier<MobileHostCatalog?>(
+        MobileHostCatalog(
+          defaultTargetHostId: localHostId,
+          hosts: [hostA, hostB, hostCOffline, hostDLegacy],
+        ),
+      );
+      addTearDown(connNotifier.dispose);
+      addTearDown(hostsNotifier.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          AgentManageScreen(
+            connectionListenable: connNotifier,
+            hostsListenable: hostsNotifier,
+            computerName: 'MacBook Pro',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(HostScopeBar.barKey), findsOneWidget);
+      expect(find.text('公司号'), findsOneWidget);
+
+      // Switch to Host B -> loads Host B instances.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-b')));
+      await tester.pumpAndSettle();
+      expect(find.text('远端算力号'), findsOneWidget);
+      expect(find.text('公司号'), findsNothing);
+
+      // Toggle Host B instance -> routes updateInstance to Host B only.
+      rpcA.calls.clear();
+      rpcB.calls.clear();
+      await tester.tap(
+        find.byKey(AgentManageScreen.toggleKey('claude-remote')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        rpcB.calls.any(
+          (c) =>
+              c.method == MobileAgentMethods.updateInstance &&
+              c.params['instanceId'] == 'claude-remote',
+        ),
+        isTrue,
+      );
+      expect(
+        rpcA.calls.any((c) => c.method == MobileAgentMethods.updateInstance),
+        isFalse,
+      );
+
+      // Create new instance on Host B via editor -> routes createInstance to Host B only.
+      await tester.tap(find.byKey(AgentManageScreen.createButtonKey('claude')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(AgentInstanceEditorScreen.labelInputKey),
+        '远端新实例',
+      );
+      await tester.tap(find.byKey(AgentInstanceEditorScreen.saveButtonKey));
+      await tester.pumpAndSettle();
+      expect(
+        rpcB.calls.any((c) => c.method == MobileAgentMethods.createInstance),
+        isTrue,
+      );
+      expect(
+        rpcA.calls.any((c) => c.method == MobileAgentMethods.createInstance),
+        isFalse,
+      );
+      expect(find.text('远端新实例'), findsOneWidget);
+
+      // Switch to revoked Host C -> renders HostUnavailableNoticeCard & disables refresh/mutations.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-c')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(HostUnavailableNoticeCard.cardKey), findsOneWidget);
+      expect(find.text('主机「Linux Rig」授权已撤销'), findsOneWidget);
+      expect(find.text('桌面端对此主机的授权已撤销'), findsOneWidget);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.byKey(AgentManageScreen.refreshDetectButtonKey),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(find.byKey(AgentManageScreen.defaultCardKey), findsNothing);
+      expect(find.byKey(AgentManageScreen.globalCreateButtonKey), findsNothing);
+
+      // Switch to legacy Host D -> renders upgrade notice & disables mutations.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-d')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(HostUnavailableNoticeCard.cardKey), findsOneWidget);
+      expect(find.text('需更新远程主机「Old Mini」'), findsOneWidget);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.byKey(AgentManageScreen.refreshDetectButtonKey),
+            )
+            .onPressed,
+        isNull,
+      );
+    },
+  );
+
+  testWidgets('远端主机实例编辑页打开期间若该主机被移除，二级页连接置空并禁止向本地主机写入', (tester) async {
+    const hostA = MobileHostDescriptor(
+      id: localHostId,
+      name: 'MacBook Pro',
+      kind: MobileHostKind.desktop,
+      badgeColor: MobileHostBadgeColor.blue,
+      status: MobileHostStatus.connected,
+      proxySupported: true,
+    );
+    const hostB = MobileHostDescriptor(
+      id: 'host-b',
+      name: 'Mac Studio',
+      kind: MobileHostKind.desktop,
+      badgeColor: MobileHostBadgeColor.green,
+      status: MobileHostStatus.connected,
+      proxySupported: true,
+    );
+
+    final rpcA = _AgentManageHost();
+    final rpcB = _AgentManageHost()
+      ..instances = [
+        {
+          'instanceId': 'claude',
+          'agentId': 'claude',
+          'label': 'Claude Code',
+          'enabled': true,
+          'isDefault': true,
+          'values': <String, dynamic>{},
+        },
+        {
+          'instanceId': 'claude-remote',
+          'agentId': 'claude',
+          'label': '远端算力号',
+          'enabled': true,
+          'isDefault': false,
+          'values': <String, dynamic>{},
+        },
+      ];
+    final conn = _MultiHostAgentConnection({localHostId: rpcA, 'host-b': rpcB});
+    final connNotifier = ValueNotifier<MobileConnection?>(conn);
+    final hostsNotifier = ValueNotifier<MobileHostCatalog?>(
+      MobileHostCatalog(
+        defaultTargetHostId: localHostId,
+        hosts: [hostA, hostB],
+      ),
+    );
+    addTearDown(connNotifier.dispose);
+    addTearDown(hostsNotifier.dispose);
+
+    await tester.pumpWidget(
+      _wrap(
+        AgentManageScreen(
+          connectionListenable: connNotifier,
+          hostsListenable: hostsNotifier,
+          computerName: 'MacBook Pro',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Switch to Host B and open the instance editor for 'claude-remote'.
+    await tester.tap(find.byKey(HostScopeBar.chipKey('host-b')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(AgentManageScreen.instanceTileKey('claude-remote')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(AgentInstanceEditorScreen.saveButtonKey), findsOneWidget);
+
+    // Desktop A removes Host B while the editor screen is still open.
+    rpcA.calls.clear();
+    rpcB.calls.clear();
+    hostsNotifier.value = MobileHostCatalog(
+      defaultTargetHostId: localHostId,
+      hosts: [hostA],
+    );
+    await tester.pumpAndSettle();
+
+    // Editor must stay pinned to removed Host B (connection == null) and disable Save,
+    // never silently rebinding to Local Host A!
+    final saveButton = tester.widget<ButtonStyleButton>(
+      find.byKey(AgentInstanceEditorScreen.saveButtonKey),
+    );
+    expect(saveButton.onPressed, isNull);
+
+    await tester.enterText(
+      find.byKey(AgentInstanceEditorScreen.labelInputKey),
+      '不应写入本地',
+    );
+    await tester.tap(
+      find.byKey(AgentInstanceEditorScreen.saveButtonKey),
+      warnIfMissed: false,
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      rpcA.calls.any(
+        (c) =>
+            c.method == MobileAgentMethods.updateInstance ||
+            c.method == MobileAgentMethods.createInstance ||
+            c.method == MobileAgentMethods.removeInstance,
+      ),
+      isFalse,
+    );
+    expect(
+      rpcB.calls.any(
+        (c) =>
+            c.method == MobileAgentMethods.updateInstance ||
+            c.method == MobileAgentMethods.createInstance ||
+            c.method == MobileAgentMethods.removeInstance,
+      ),
+      isFalse,
+    );
+  });
+}
+
+class _ScopedAgentProxyRpc implements HostRequests {
+  _ScopedAgentProxyRpc(this.hostsById);
+
+  final Map<String, _AgentManageHost> hostsById;
+
+  @override
+  Stream<Map<String, dynamic>> get notifications => const Stream.empty();
+
+  @override
+  Future<Object?> call(String method, Map<String, Object?> params) {
+    if (method == MobileHostsMethods.rpc) {
+      final hostId = params['hostId'] as String;
+      final innerMethod = params['method'] as String;
+      final innerParams =
+          (params['params'] as Map<Object?, Object?>?)
+              ?.cast<String, Object?>() ??
+          const <String, Object?>{};
+      return hostsById[hostId]!.call(innerMethod, innerParams);
+    }
+    return hostsById[localHostId]!.call(method, params);
+  }
+}
+
+class _MultiHostAgentConnection implements MobileConnection {
+  _MultiHostAgentConnection(Map<String, _AgentManageHost> hostsById)
+    : _rootRpc = _ScopedAgentProxyRpc(hostsById),
+      projects = MobileProjectManageClient(
+        hostsById[localHostId]!,
+        supportsProjectManage: true,
+      ),
+      agents = MobileAgentManageClient(
+        hostsById[localHostId]!,
+        supportsAgentManage: true,
+      );
+
+  final _ScopedAgentProxyRpc _rootRpc;
+  final Map<String, MobileHostScope> _scopes = {};
+
+  @override
+  String get computerName => 'MacBook Pro';
+  @override
+  bool get supportsProjectManage => true;
+  @override
+  bool get supportsAgentManage => true;
+  @override
+  bool get supportsHostProxy => true;
+  @override
+  final MobileProjectManageClient projects;
+  @override
+  final MobileAgentManageClient agents;
+
+  @override
+  MobileHostScope forHost(String hostId) => _scopes.putIfAbsent(
+    hostId,
+    () => MobileHostScope(
+      hostId: hostId,
+      rootRpc: _rootRpc,
+      computerName: hostId == localHostId ? 'MacBook Pro' : 'Mac Studio',
+    ),
+  );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _LargeModelCatalogHost implements HostRequests {

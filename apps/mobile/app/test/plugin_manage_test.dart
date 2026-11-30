@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 import 'package:pigcode_mobile/app_theme.dart';
+import 'package:pigcode_mobile/manage/host_scope_bar.dart';
 import 'package:pigcode_mobile/manage/manage_utils.dart';
 import 'package:pigcode_mobile/manage/plugin_detail_sheet.dart';
 import 'package:pigcode_mobile/manage/plugin_manage_screen.dart';
@@ -9,6 +12,7 @@ import 'package:pigcode_mobile/manage/plugin_manage_screen.dart';
 class _PluginManageHost implements HostRequests {
   final List<({String method, Map<String, Object?> params})> calls = [];
   bool failConflictOnEnable = false;
+  Completer<void>? setEnabledGate;
 
   List<Map<String, dynamic>> plugins = [
     {
@@ -210,6 +214,10 @@ class _PluginManageHost implements HostRequests {
       case MobilePluginMethods.refreshMarketplaces:
         return {'marketplaces': marketplaces, 'truncated': false};
       case MobilePluginMethods.setEnabled:
+        final gate = setEnabledGate;
+        if (gate != null && !gate.isCompleted) {
+          await gate.future;
+        }
         final id = params['id'] as String;
         final enabled = params['enabled'] as bool;
         if (failConflictOnEnable && id == 'cap.git-auth' && enabled) {
@@ -750,4 +758,557 @@ void main() {
       expect(recoveredInstallBtn.onPressed, isNotNull);
     },
   );
+
+  testWidgets(
+    'PluginManageScreen switches to Host B to load/toggle/install plugins and blocks offline/legacy hosts',
+    (tester) async {
+      const hostA = MobileHostDescriptor(
+        id: localHostId,
+        name: 'MacBook Pro',
+        kind: MobileHostKind.local,
+        badgeColor: MobileHostBadgeColor.blue,
+        status: MobileHostStatus.connected,
+        proxySupported: true,
+      );
+      const hostB = MobileHostDescriptor(
+        id: 'host-b',
+        name: 'Mac Studio',
+        kind: MobileHostKind.desktop,
+        badgeColor: MobileHostBadgeColor.green,
+        status: MobileHostStatus.connected,
+        proxySupported: true,
+      );
+      const hostCOffline = MobileHostDescriptor(
+        id: 'host-c',
+        name: 'Linux Rig',
+        kind: MobileHostKind.headless,
+        badgeColor: MobileHostBadgeColor.amber,
+        status: MobileHostStatus.authFailed,
+        proxySupported: true,
+      );
+      const hostDLegacy = MobileHostDescriptor(
+        id: 'host-d',
+        name: 'Old Mini',
+        kind: MobileHostKind.desktop,
+        badgeColor: MobileHostBadgeColor.slate,
+        status: MobileHostStatus.connected,
+        proxySupported: false,
+      );
+
+      final rpcA = _PluginManageHost();
+      final rpcB = _PluginManageHost()
+        ..plugins = [
+          {
+            'id': 'remote.tool',
+            'name': 'remote-tool',
+            'displayName': '远端加速插件',
+            'description': '仅安装在远端主机',
+            'version': '2.0.0',
+            'kind': 'capability',
+            'enabled': true,
+            'builtin': false,
+            'apiVersion': 1,
+            'permissions': <String>[],
+            'provides': <String>[],
+            'conflict': null,
+            'error': null,
+            'originKind': 'npm',
+            'marketplaceId': null,
+            'marketplacePluginName': null,
+            'originLabel': 'npm:remote-tool',
+            'canUpdate': false,
+          },
+        ];
+      final conn = _MultiHostPluginConnection({
+        localHostId: rpcA,
+        'host-b': rpcB,
+      });
+      final connNotifier = ValueNotifier<MobileConnection?>(conn);
+      final hostsNotifier = ValueNotifier<MobileHostCatalog?>(
+        MobileHostCatalog(
+          defaultTargetHostId: localHostId,
+          hosts: [hostA, hostB, hostCOffline, hostDLegacy],
+        ),
+      );
+      addTearDown(connNotifier.dispose);
+      addTearDown(hostsNotifier.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          PluginManageScreen(
+            connectionListenable: connNotifier,
+            hostsListenable: hostsNotifier,
+            computerName: 'MacBook Pro',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(HostScopeBar.barKey), findsOneWidget);
+      expect(find.text('Claude Code'), findsOneWidget);
+
+      // Switch to Host B -> loads Host B plugins.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-b')));
+      await tester.pumpAndSettle();
+      expect(find.text('远端加速插件'), findsOneWidget);
+      expect(find.text('Claude Code'), findsNothing);
+
+      // Toggle Host B plugin -> routes setEnabled to Host B only.
+      rpcA.calls.clear();
+      rpcB.calls.clear();
+      await tester.tap(
+        find.byKey(PluginManageScreen.pluginToggleKey('remote.tool')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        rpcB.calls.any(
+          (c) =>
+              c.method == MobilePluginMethods.setEnabled &&
+              c.params['id'] == 'remote.tool' &&
+              c.params['enabled'] == false,
+        ),
+        isTrue,
+      );
+      expect(
+        rpcA.calls.any((c) => c.method == MobilePluginMethods.setEnabled),
+        isFalse,
+      );
+
+      // Install from marketplace on Host B -> routes installFromMarketplace to Host B only.
+      await tester.tap(find.byKey(PluginManageScreen.marketplaceTabKey));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(PluginManageScreen.marketInstallButtonKey('new-tool')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        rpcB.calls.any(
+          (c) =>
+              c.method == MobilePluginMethods.installFromMarketplace &&
+              c.params['name'] == 'new-tool',
+        ),
+        isTrue,
+      );
+      expect(
+        rpcA.calls.any(
+          (c) => c.method == MobilePluginMethods.installFromMarketplace,
+        ),
+        isFalse,
+      );
+
+      // Switch to authFailed Host C -> renders HostUnavailableNoticeCard & disables mutations.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-c')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(HostUnavailableNoticeCard.cardKey), findsOneWidget);
+      expect(find.text('主机「Linux Rig」认证失败'), findsOneWidget);
+      expect(find.text('主机身份验证失败'), findsOneWidget);
+      expect(
+        tester
+            .widget<IconButton>(find.byKey(PluginManageScreen.refreshButtonKey))
+            .onPressed,
+        isNull,
+      );
+      expect(
+        find.byKey(PluginManageScreen.pluginToggleKey('remote.tool')),
+        findsNothing,
+      );
+
+      // Switch to legacy Host D -> renders upgrade notice & disables mutations.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-d')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(HostUnavailableNoticeCard.cardKey), findsOneWidget);
+      expect(find.text('需更新远程主机「Old Mini」'), findsOneWidget);
+      expect(
+        tester
+            .widget<IconButton>(find.byKey(PluginManageScreen.refreshButtonKey))
+            .onPressed,
+        isNull,
+      );
+    },
+  );
+
+  testWidgets(
+    'In-flight plugin toggle on Host A completing after switching to Host B does not pollute Host B list',
+    (tester) async {
+      const hostA = MobileHostDescriptor(
+        id: localHostId,
+        name: 'MacBook Pro',
+        kind: MobileHostKind.local,
+        badgeColor: MobileHostBadgeColor.blue,
+        status: MobileHostStatus.connected,
+        proxySupported: true,
+      );
+      const hostB = MobileHostDescriptor(
+        id: 'host-b',
+        name: 'Mac Studio',
+        kind: MobileHostKind.desktop,
+        badgeColor: MobileHostBadgeColor.green,
+        status: MobileHostStatus.connected,
+        proxySupported: true,
+      );
+
+      final toggleGateA = Completer<void>();
+      final rpcA = _PluginManageHost()..setEnabledGate = toggleGateA;
+      final rpcB = _PluginManageHost()
+        ..plugins = [
+          {
+            'id': 'remote.only',
+            'name': 'remote-only',
+            'displayName': '远端独占插件',
+            'description': '仅在 Host B',
+            'version': '1.0.0',
+            'kind': 'capability',
+            'enabled': true,
+            'builtin': false,
+            'apiVersion': 1,
+            'permissions': <String>[],
+            'provides': <String>[],
+            'conflict': null,
+            'error': null,
+            'originKind': 'npm',
+            'marketplaceId': null,
+            'marketplacePluginName': null,
+            'originLabel': 'npm:remote-only',
+            'canUpdate': false,
+          },
+        ];
+      final conn = _MultiHostPluginConnection({
+        localHostId: rpcA,
+        'host-b': rpcB,
+      });
+      final connNotifier = ValueNotifier<MobileConnection?>(conn);
+      final hostsNotifier = ValueNotifier<MobileHostCatalog?>(
+        MobileHostCatalog(
+          defaultTargetHostId: localHostId,
+          hosts: [hostA, hostB],
+        ),
+      );
+      addTearDown(connNotifier.dispose);
+      addTearDown(hostsNotifier.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          PluginManageScreen(
+            connectionListenable: connNotifier,
+            hostsListenable: hostsNotifier,
+            computerName: 'MacBook Pro',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Start toggling 'ui.demo' on Host A (suspended by toggleGateA).
+      await tester.tap(
+        find.byKey(PluginManageScreen.pluginToggleKey('ui.demo')),
+      );
+      await tester.pump();
+
+      // Rapidly switch to Host B before Host A's toggle finishes.
+      await tester.tap(find.byKey(HostScopeBar.chipKey('host-b')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(PluginManageScreen.pluginCardKey('remote.only')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(PluginManageScreen.pluginCardKey('ui.demo')),
+        findsNothing,
+      );
+
+      // Complete Host A's in-flight toggle -> must NOT upsert 'ui.demo' into Host B or trigger Host B reload.
+      rpcB.calls.clear();
+      toggleGateA.complete();
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(PluginManageScreen.pluginCardKey('remote.only')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(PluginManageScreen.pluginCardKey('ui.demo')),
+        findsNothing,
+      );
+      expect(rpcB.calls, isEmpty);
+    },
+  );
+
+  testWidgets('远端主机插件详情抽屉打开期间若该主机被移除，详情页置为离线且不会向本地主机执行卸载', (tester) async {
+    const hostA = MobileHostDescriptor(
+      id: localHostId,
+      name: 'MacBook Pro',
+      kind: MobileHostKind.desktop,
+      badgeColor: MobileHostBadgeColor.blue,
+      status: MobileHostStatus.connected,
+      proxySupported: true,
+    );
+    const hostB = MobileHostDescriptor(
+      id: 'host-b',
+      name: 'Mac Studio',
+      kind: MobileHostKind.desktop,
+      badgeColor: MobileHostBadgeColor.green,
+      status: MobileHostStatus.connected,
+      proxySupported: true,
+    );
+
+    final rpcA = _PluginManageHost();
+    final rpcB = _PluginManageHost()
+      ..plugins = [
+        {
+          'id': 'ui.demo',
+          'name': 'ui-demo',
+          'displayName': '远端主题包',
+          'description': '远端同名插件',
+          'version': '2.0.0',
+          'kind': 'ui',
+          'enabled': true,
+          'builtin': false,
+          'apiVersion': 1,
+          'permissions': <String>[],
+          'provides': <String>[],
+          'conflict': null,
+          'error': null,
+          'originKind': 'npm',
+          'marketplaceId': null,
+          'marketplacePluginName': null,
+          'originLabel': 'npm:ui-demo',
+          'canUpdate': false,
+        },
+      ];
+    final conn = _MultiHostPluginConnection({
+      localHostId: rpcA,
+      'host-b': rpcB,
+    });
+    final connNotifier = ValueNotifier<MobileConnection?>(conn);
+    final hostsNotifier = ValueNotifier<MobileHostCatalog?>(
+      MobileHostCatalog(
+        defaultTargetHostId: localHostId,
+        hosts: [hostA, hostB],
+      ),
+    );
+    addTearDown(connNotifier.dispose);
+    addTearDown(hostsNotifier.dispose);
+
+    await tester.pumpWidget(
+      _wrap(
+        PluginManageScreen(
+          connectionListenable: connNotifier,
+          hostsListenable: hostsNotifier,
+          computerName: 'MacBook Pro',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Switch to Host B and open installed plugin detail sheet for 'ui.demo'.
+    await tester.tap(find.byKey(HostScopeBar.chipKey('host-b')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(PluginManageScreen.pluginCardKey('ui.demo')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(PluginDetailSheet.uninstallButtonKey), findsOneWidget);
+
+    // Remove Host B while the detail sheet is open.
+    rpcA.calls.clear();
+    rpcB.calls.clear();
+    hostsNotifier.value = MobileHostCatalog(
+      defaultTargetHostId: localHostId,
+      hosts: [hostA],
+    );
+    await tester.pumpAndSettle();
+
+    // Uninstall button must be disabled (pinned connection became null),
+    // and tapping must NOT uninstall 'ui.demo' on Local Host A.
+    final uninstallBtn = tester.widget<OutlinedButton>(
+      find.byKey(PluginDetailSheet.uninstallButtonKey),
+    );
+    expect(uninstallBtn.onPressed, isNull);
+    await tester.tap(
+      find.byKey(PluginDetailSheet.uninstallButtonKey),
+      warnIfMissed: false,
+    );
+    await tester.pumpAndSettle();
+    expect(
+      rpcA.calls.any((c) => c.method == MobilePluginMethods.uninstall),
+      isFalse,
+    );
+    expect(
+      rpcB.calls.any((c) => c.method == MobilePluginMethods.uninstall),
+      isFalse,
+    );
+  });
+
+  testWidgets('远端主机短暂离线恢复后，离线前遗留的在途写操作完成不会污染恢复后的状态或弹旧提示', (tester) async {
+    const hostA = MobileHostDescriptor(
+      id: localHostId,
+      name: 'MacBook Pro',
+      kind: MobileHostKind.desktop,
+      badgeColor: MobileHostBadgeColor.blue,
+      status: MobileHostStatus.connected,
+      proxySupported: true,
+    );
+    const hostBOnline = MobileHostDescriptor(
+      id: 'host-b',
+      name: 'Mac Studio',
+      kind: MobileHostKind.desktop,
+      badgeColor: MobileHostBadgeColor.green,
+      status: MobileHostStatus.connected,
+      proxySupported: true,
+    );
+    const hostBOffline = MobileHostDescriptor(
+      id: 'host-b',
+      name: 'Mac Studio',
+      kind: MobileHostKind.desktop,
+      badgeColor: MobileHostBadgeColor.green,
+      status: MobileHostStatus.offline,
+      proxySupported: true,
+    );
+
+    final toggleGateB = Completer<void>();
+    final rpcA = _PluginManageHost();
+    final rpcB = _PluginManageHost()
+      ..setEnabledGate = toggleGateB
+      ..plugins = [
+        {
+          'id': 'remote.only',
+          'name': 'remote-only',
+          'displayName': '远端独占插件',
+          'description': '仅在 Host B',
+          'version': '1.0.0',
+          'kind': 'capability',
+          'enabled': true,
+          'builtin': false,
+          'apiVersion': 1,
+          'permissions': <String>[],
+          'provides': <String>[],
+          'conflict': null,
+          'error': null,
+          'originKind': 'npm',
+          'marketplaceId': null,
+          'marketplacePluginName': null,
+          'originLabel': 'npm:remote-only',
+          'canUpdate': false,
+        },
+      ];
+    final conn = _MultiHostPluginConnection({
+      localHostId: rpcA,
+      'host-b': rpcB,
+    });
+    final connNotifier = ValueNotifier<MobileConnection?>(conn);
+    final hostsNotifier = ValueNotifier<MobileHostCatalog?>(
+      MobileHostCatalog(
+        defaultTargetHostId: localHostId,
+        hosts: [hostA, hostBOnline],
+      ),
+    );
+    addTearDown(connNotifier.dispose);
+    addTearDown(hostsNotifier.dispose);
+
+    await tester.pumpWidget(
+      _wrap(
+        PluginManageScreen(
+          connectionListenable: connNotifier,
+          hostsListenable: hostsNotifier,
+          computerName: 'MacBook Pro',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(HostScopeBar.chipKey('host-b')));
+    await tester.pumpAndSettle();
+
+    // Start toggling on Host B (suspended by toggleGateB).
+    await tester.tap(
+      find.byKey(PluginManageScreen.pluginToggleKey('remote.only')),
+    );
+    await tester.pump();
+
+    // Host B drops offline -> unavailableHost != null must bump _hostEpoch and clear busy set.
+    hostsNotifier.value = MobileHostCatalog(
+      defaultTargetHostId: localHostId,
+      hosts: [hostA, hostBOffline],
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(HostUnavailableNoticeCard.cardKey), findsOneWidget);
+
+    // Host B quickly reconnects while the old toggle RPC is still pending.
+    hostsNotifier.value = MobileHostCatalog(
+      defaultTargetHostId: localHostId,
+      hosts: [hostA, hostBOnline],
+    );
+    await tester.pumpAndSettle();
+    final toggleAfterReconnect = tester.widget<Switch>(
+      find.byKey(PluginManageScreen.pluginToggleKey('remote.only')),
+    );
+    expect(toggleAfterReconnect.value, isTrue);
+    expect(toggleAfterReconnect.onChanged, isNotNull);
+
+    // Now the stale pre-disconnect RPC finally resolves with enabled=false -> must be ignored!
+    toggleGateB.complete();
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<Switch>(
+            find.byKey(PluginManageScreen.pluginToggleKey('remote.only')),
+          )
+          .value,
+      isTrue,
+    );
+  });
+}
+
+class _ScopedPluginProxyRpc implements HostRequests {
+  _ScopedPluginProxyRpc(this.hostsById);
+
+  final Map<String, _PluginManageHost> hostsById;
+
+  @override
+  Stream<Map<String, dynamic>> get notifications => const Stream.empty();
+
+  @override
+  Future<Object?> call(String method, Map<String, Object?> params) {
+    if (method == MobileHostsMethods.rpc) {
+      final hostId = params['hostId'] as String;
+      final innerMethod = params['method'] as String;
+      final innerParams =
+          (params['params'] as Map<Object?, Object?>?)
+              ?.cast<String, Object?>() ??
+          const <String, Object?>{};
+      return hostsById[hostId]!.call(innerMethod, innerParams);
+    }
+    return hostsById[localHostId]!.call(method, params);
+  }
+}
+
+class _MultiHostPluginConnection implements MobileConnection {
+  _MultiHostPluginConnection(Map<String, _PluginManageHost> hostsById)
+    : _rootRpc = _ScopedPluginProxyRpc(hostsById),
+      plugins = MobilePluginManageClient(
+        hostsById[localHostId]!,
+        supportsPluginManage: true,
+      );
+
+  final _ScopedPluginProxyRpc _rootRpc;
+  final Map<String, MobileHostScope> _scopes = {};
+
+  @override
+  String get computerName => 'MacBook Pro';
+  @override
+  bool get supportsPluginManage => true;
+  @override
+  bool get supportsHostProxy => true;
+  @override
+  final MobilePluginManageClient plugins;
+
+  @override
+  MobileHostScope forHost(String hostId) => _scopes.putIfAbsent(
+    hostId,
+    () => MobileHostScope(
+      hostId: hostId,
+      rootRpc: _rootRpc,
+      computerName: hostId == localHostId ? 'MacBook Pro' : 'Mac Studio',
+    ),
+  );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

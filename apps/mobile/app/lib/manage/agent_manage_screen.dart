@@ -11,6 +11,7 @@ import '../theme_colors.dart';
 import '../timeline/timeline_tokens.dart';
 import '../workspace_icon.dart';
 import 'agent_instance_editor_screen.dart';
+import 'host_scope_bar.dart';
 import 'manage_form_widgets.dart';
 import 'manage_utils.dart';
 
@@ -20,6 +21,8 @@ class AgentManageScreen extends StatefulWidget {
   const AgentManageScreen({
     super.key,
     required this.connectionListenable,
+    this.hostsListenable,
+    this.initialHostId = localHostId,
     this.computerName,
   });
 
@@ -39,16 +42,22 @@ class AgentManageScreen extends StatefulWidget {
       ValueKey('agent-default-option-$instanceId');
 
   final ValueListenable<MobileConnection?> connectionListenable;
+  final ValueListenable<MobileHostCatalog?>? hostsListenable;
+  final String initialHostId;
   final String? computerName;
 
   static Future<void> open(
     BuildContext context, {
     required ValueListenable<MobileConnection?> connectionListenable,
+    ValueListenable<MobileHostCatalog?>? hostsListenable,
+    String initialHostId = localHostId,
     String? computerName,
   }) => Navigator.of(context).push<void>(
     MaterialPageRoute<void>(
       builder: (_) => AgentManageScreen(
         connectionListenable: connectionListenable,
+        hostsListenable: hostsListenable,
+        initialHostId: initialHostId,
         computerName: computerName,
       ),
     ),
@@ -59,7 +68,9 @@ class AgentManageScreen extends StatefulWidget {
 }
 
 class _AgentManageScreenState extends State<AgentManageScreen> {
+  late final HostScopeConnectionBridge _bridge;
   MobileConnection? _connection;
+  String _loadedHostId = localHostId;
   MobileAgentListResult? _data;
   Map<String, MobileAgentStatus> _statuses = const {};
   bool _loading = true;
@@ -68,42 +79,98 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
   bool _otherExpanded = false;
   String? _error;
   int _seq = 0;
+  int _hostEpoch = 0;
 
   @override
   void initState() {
     super.initState();
-    _connection = widget.connectionListenable.value;
-    widget.connectionListenable.addListener(_onConnectionChanged);
-    unawaited(_load());
+    _bridge = HostScopeConnectionBridge(
+      connectionListenable: widget.connectionListenable,
+      hostsListenable: widget.hostsListenable,
+      initialHostId: widget.initialHostId,
+    );
+    _connection = _bridge.scopedConnection;
+    _loadedHostId = _bridge.selectedHostId;
+    _bridge.addListener(_onBridgeChanged);
+    if (_bridge.unavailableHost != null) {
+      _loading = false;
+    } else {
+      unawaited(_load());
+    }
   }
 
   @override
   void didUpdateWidget(covariant AgentManageScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.connectionListenable != widget.connectionListenable) {
-      oldWidget.connectionListenable.removeListener(_onConnectionChanged);
-      widget.connectionListenable.addListener(_onConnectionChanged);
-      _onConnectionChanged();
+    if (oldWidget.connectionListenable != widget.connectionListenable ||
+        oldWidget.hostsListenable != widget.hostsListenable) {
+      _bridge.updateSources(
+        connectionListenable: widget.connectionListenable,
+        hostsListenable: widget.hostsListenable,
+      );
     }
   }
 
   @override
   void dispose() {
-    widget.connectionListenable.removeListener(_onConnectionChanged);
+    _bridge.removeListener(_onBridgeChanged);
+    _bridge.dispose();
     super.dispose();
   }
 
-  void _onConnectionChanged() {
+  void _onBridgeChanged() {
     if (!mounted) return;
-    final next = widget.connectionListenable.value;
-    final reconnected = next != null && !identical(next, _connection);
-    setState(() => _connection = next);
-    if (reconnected) {
+    final nextConn = _bridge.scopedConnection;
+    final nextHostId = _bridge.selectedHostId;
+    final hostChanged = nextHostId != _loadedHostId;
+    final connChanged = nextConn != _connection;
+    final unavailableHost = _bridge.unavailableHost;
+    final rootOffline = nextConn == null && unavailableHost == null;
+    final shouldReload = nextConn != null && (hostChanged || connChanged);
+    if (hostChanged || nextConn == null) {
+      _seq++;
+    }
+    if (hostChanged || unavailableHost != null) {
+      _hostEpoch++;
+    }
+    setState(() {
+      _connection = nextConn;
+      _loadedHostId = nextHostId;
+      if (hostChanged) {
+        _data = null;
+        _statuses = const {};
+        _detecting = false;
+        _updating = false;
+        _otherExpanded = false;
+        _loading = nextConn != null;
+        _error = rootOffline ? '电脑连接已断开，重连后将自动刷新。' : null;
+      } else if (unavailableHost != null) {
+        _loading = false;
+        _detecting = false;
+        _updating = false;
+        _error = null;
+      } else if (rootOffline) {
+        _loading = false;
+        _detecting = false;
+        if (_data == null) {
+          _error = '电脑连接已断开，重连后将自动刷新。';
+        }
+      }
+    });
+    if (shouldReload) {
       unawaited(_load());
     }
   }
 
   Future<void> _load({bool refreshDetect = false}) async {
+    if (_bridge.unavailableHost != null) {
+      setState(() {
+        _loading = false;
+        _detecting = false;
+        _error = null;
+      });
+      return;
+    }
     final conn = _connection;
     final seq = ++_seq;
     setState(() {
@@ -191,6 +258,7 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
     final conn = _connection;
     final data = _data;
     if (conn == null || data == null || _updating) return;
+    final epoch = _hostEpoch;
 
     final choices =
         <({String? agentId, String? instanceId, String label, bool selected})>[
@@ -242,7 +310,7 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
             ],
           ),
         );
-    if (!mounted || picked == null) return;
+    if (!mounted || picked == null || epoch != _hostEpoch) return;
 
     setState(() => _updating = true);
     try {
@@ -250,24 +318,25 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
         agentId: picked.agentId,
         instanceId: picked.instanceId,
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(const SnackBar(content: Text('已更新默认 Agent')));
       await _load();
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(SnackBar(content: Text(manageErrorMessage(error))));
     } finally {
-      if (mounted) setState(() => _updating = false);
+      if (mounted && epoch == _hostEpoch) setState(() => _updating = false);
     }
   }
 
   Future<void> _pickAgentToCreate() async {
     final data = _data;
     if (_connection == null || data == null || _updating) return;
+    final epoch = _hostEpoch;
     final candidates = data.agents
         .where((agent) => agent.registered)
         .toList(growable: false);
@@ -289,7 +358,7 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
           ),
       ],
     );
-    if (!mounted || picked == null) return;
+    if (!mounted || picked == null || epoch != _hostEpoch) return;
     await _openEditor(picked);
   }
 
@@ -299,21 +368,22 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
   ) async {
     final conn = _connection;
     if (conn == null || _updating) return;
+    final epoch = _hostEpoch;
     setState(() => _updating = true);
     try {
       await conn.agents.updateInstance(
         instanceId: instance.instanceId,
         enabled: enabled,
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       await _load();
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(SnackBar(content: Text(manageErrorMessage(error))));
     } finally {
-      if (mounted) setState(() => _updating = false);
+      if (mounted && epoch == _hostEpoch) setState(() => _updating = false);
     }
   }
 
@@ -321,14 +391,21 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
     MobileAgentSummary agent, {
     MobileAgentInstance? instance,
   }) async {
-    final changed = await AgentInstanceEditorScreen.open(
-      context,
-      connectionListenable: widget.connectionListenable,
-      computerName: widget.computerName,
-      agent: agent,
-      instance: instance,
+    if (_connection == null) return;
+    final epoch = _hostEpoch;
+    final displayHostName = _bridge.displayHostName(
+      fallback: widget.computerName,
     );
-    if (!mounted || changed != true) return;
+    final changed = await _bridge.runWithPinnedHostConnection(
+      (connectionListenable) => AgentInstanceEditorScreen.open(
+        context,
+        connectionListenable: connectionListenable,
+        computerName: displayHostName,
+        agent: agent,
+        instance: instance,
+      ),
+    );
+    if (!mounted || changed != true || epoch != _hostEpoch) return;
     await _load(refreshDetect: true);
   }
 
@@ -377,9 +454,14 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
     final colors = theme.brightness == Brightness.dark
         ? pigcodeDark
         : pigcodeLight;
+    final unavailableHost = _bridge.unavailableHost;
+    final displayComputerName = _bridge.displayHostName(
+      fallback: widget.computerName,
+    );
 
     final agents = _data?.agents ?? const <MobileAgentSummary>[];
-    final hasCreatable = agents.any((a) => a.registered);
+    final hasCreatable =
+        unavailableHost == null && agents.any((a) => a.registered);
     final primaryAgents = <MobileAgentSummary>[];
     final otherAgents = <MobileAgentSummary>[];
     for (final agent in agents) {
@@ -395,7 +477,7 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
       appBar: AppBar(
         title: ManageAppBarTitle(
           title: 'Agent 实例',
-          computerName: widget.computerName,
+          computerName: displayComputerName,
         ),
         centerTitle: true,
         scrolledUnderElevation: 0,
@@ -429,7 +511,10 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
                   key: AgentManageScreen.refreshDetectButtonKey,
                   tooltip: '重新检测状态',
                   padding: EdgeInsets.zero,
-                  onPressed: _connection == null || _detecting
+                  onPressed:
+                      _connection == null ||
+                          unavailableHost != null ||
+                          _detecting
                       ? null
                       : () => unawaited(_detect(refresh: true)),
                   icon: _detecting
@@ -472,9 +557,16 @@ class _AgentManageScreenState extends State<AgentManageScreen> {
         top: false,
         child: Column(
           children: [
-            if (_connection == null) const ManageOfflineBanner(),
+            HostScopeBar(
+              hosts: _bridge.hosts,
+              selectedHostId: _bridge.selectedHostId,
+              onSelected: _bridge.selectHost,
+            ),
+            if (_bridge.isRootOffline) const ManageOfflineBanner(),
             Expanded(
-              child: _loading
+              child: unavailableHost != null
+                  ? HostUnavailableNoticeCard(host: unavailableHost)
+                  : _loading
                   ? const Center(child: CircularProgressIndicator.adaptive())
                   : _error != null
                   ? Center(

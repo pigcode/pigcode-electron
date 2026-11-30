@@ -9,6 +9,7 @@ import '../mobile_glass.dart';
 import '../theme_colors.dart';
 import '../timeline/timeline_tokens.dart';
 import '../workspace_icon.dart';
+import 'host_scope_bar.dart';
 import 'manage_form_widgets.dart';
 import 'manage_utils.dart';
 import 'plugin_detail_sheet.dart';
@@ -22,6 +23,8 @@ class PluginManageScreen extends StatefulWidget {
   const PluginManageScreen({
     super.key,
     required this.connectionListenable,
+    this.hostsListenable,
+    this.initialHostId = localHostId,
     this.computerName,
   });
 
@@ -54,16 +57,22 @@ class PluginManageScreen extends StatefulWidget {
       ValueKey('market-update-$entryName');
 
   final ValueListenable<MobileConnection?> connectionListenable;
+  final ValueListenable<MobileHostCatalog?>? hostsListenable;
+  final String initialHostId;
   final String? computerName;
 
   static Future<void> open(
     BuildContext context, {
     required ValueListenable<MobileConnection?> connectionListenable,
+    ValueListenable<MobileHostCatalog?>? hostsListenable,
+    String initialHostId = localHostId,
     String? computerName,
   }) => Navigator.of(context).push<void>(
     MaterialPageRoute<void>(
       builder: (_) => PluginManageScreen(
         connectionListenable: connectionListenable,
+        hostsListenable: hostsListenable,
+        initialHostId: initialHostId,
         computerName: computerName,
       ),
     ),
@@ -76,7 +85,9 @@ class PluginManageScreen extends StatefulWidget {
 class _PluginManageScreenState extends State<PluginManageScreen> {
   final TextEditingController _searchController = TextEditingController();
 
+  late final HostScopeConnectionBridge _bridge;
   MobileConnection? _connection;
+  String _loadedHostId = localHostId;
   _PluginTab _tab = _PluginTab.installed;
   _MarketFilter _marketFilter = _MarketFilter.official;
   String _query = '';
@@ -93,38 +104,95 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
   final Set<String> _busyPluginIds = <String>{};
   final Set<String> _busyMarketKeys = <String>{};
   int _seq = 0;
+  int _hostEpoch = 0;
 
   @override
   void initState() {
     super.initState();
-    _connection = widget.connectionListenable.value;
-    widget.connectionListenable.addListener(_onConnectionChanged);
-    unawaited(_load());
+    _bridge = HostScopeConnectionBridge(
+      connectionListenable: widget.connectionListenable,
+      hostsListenable: widget.hostsListenable,
+      initialHostId: widget.initialHostId,
+    );
+    _connection = _bridge.scopedConnection;
+    _loadedHostId = _bridge.selectedHostId;
+    _bridge.addListener(_onBridgeChanged);
+    if (_bridge.unavailableHost != null) {
+      _loading = false;
+    } else {
+      unawaited(_load());
+    }
   }
 
   @override
   void didUpdateWidget(covariant PluginManageScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.connectionListenable != widget.connectionListenable) {
-      oldWidget.connectionListenable.removeListener(_onConnectionChanged);
-      widget.connectionListenable.addListener(_onConnectionChanged);
-      _onConnectionChanged();
+    if (oldWidget.connectionListenable != widget.connectionListenable ||
+        oldWidget.hostsListenable != widget.hostsListenable) {
+      _bridge.updateSources(
+        connectionListenable: widget.connectionListenable,
+        hostsListenable: widget.hostsListenable,
+      );
     }
   }
 
   @override
   void dispose() {
-    widget.connectionListenable.removeListener(_onConnectionChanged);
+    _bridge.removeListener(_onBridgeChanged);
+    _bridge.dispose();
     _searchController.dispose();
     super.dispose();
   }
 
-  void _onConnectionChanged() {
+  void _onBridgeChanged() {
     if (!mounted) return;
-    final next = widget.connectionListenable.value;
-    final reconnected = next != null && !identical(next, _connection);
-    setState(() => _connection = next);
-    if (reconnected) {
+    final nextConn = _bridge.scopedConnection;
+    final nextHostId = _bridge.selectedHostId;
+    final hostChanged = nextHostId != _loadedHostId;
+    final connChanged = nextConn != _connection;
+    final unavailableHost = _bridge.unavailableHost;
+    final rootOffline = nextConn == null && unavailableHost == null;
+    final shouldReload = nextConn != null && (hostChanged || connChanged);
+    if (hostChanged || nextConn == null) {
+      _seq++;
+    }
+    if (hostChanged || unavailableHost != null) {
+      _hostEpoch++;
+    }
+    setState(() {
+      _connection = nextConn;
+      _loadedHostId = nextHostId;
+      if (hostChanged) {
+        _plugins = const [];
+        _pluginsTruncated = false;
+        _marketplaces = const [];
+        _marketplacesTruncated = false;
+        _refreshing = false;
+        _busyPluginIds.clear();
+        _busyMarketKeys.clear();
+        _loading = nextConn != null;
+        final offlineMsg = rootOffline ? '电脑连接已断开，重连后将自动刷新。' : null;
+        _error = offlineMsg;
+        _marketplacesError = offlineMsg;
+      } else if (unavailableHost != null) {
+        _loading = false;
+        _refreshing = false;
+        _error = null;
+        _marketplacesError = null;
+        _busyPluginIds.clear();
+        _busyMarketKeys.clear();
+      } else if (rootOffline) {
+        _loading = false;
+        _refreshing = false;
+        if (_plugins.isEmpty) {
+          _error = '电脑连接已断开，重连后将自动刷新。';
+        }
+        if (_marketplaces.isEmpty) {
+          _marketplacesError = '电脑连接已断开，重连后将自动刷新。';
+        }
+      }
+    });
+    if (shouldReload) {
       unawaited(_load());
     }
   }
@@ -133,6 +201,15 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
     bool refreshMarketplaces = false,
     bool silent = false,
   }) async {
+    if (_bridge.unavailableHost != null) {
+      setState(() {
+        _loading = false;
+        _refreshing = false;
+        _error = null;
+        _marketplacesError = null;
+      });
+      return;
+    }
     final conn = _connection;
     final seq = ++_seq;
     final hasAnyData = _plugins.isNotEmpty || _marketplaces.isNotEmpty;
@@ -341,22 +418,23 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
   Future<void> _togglePlugin(MobilePluginSummary plugin, bool next) async {
     final conn = _connection;
     if (conn == null || _busyPluginIds.contains(plugin.id)) return;
+    final epoch = _hostEpoch;
     setState(() => _busyPluginIds.add(plugin.id));
     try {
       final updated = await conn.plugins.setEnabled(
         id: plugin.id,
         enabled: next,
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       setState(() => _upsertInstalledPlugin(updated));
       unawaited(_load(silent: true));
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(SnackBar(content: Text(pluginActionErrorMessage(error))));
     } finally {
-      if (mounted) {
+      if (mounted && epoch == _hostEpoch) {
         setState(() => _busyPluginIds.remove(plugin.id));
       }
     }
@@ -369,25 +447,26 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
     final conn = _connection;
     final key = '${market.id}:${entry.name}';
     if (conn == null || _busyMarketKeys.contains(key)) return;
+    final epoch = _hostEpoch;
     setState(() => _busyMarketKeys.add(key));
     try {
       final installed = await conn.plugins.installFromMarketplace(
         marketplace: market.id,
         name: entry.name,
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       setState(() => _upsertInstalledPlugin(installed));
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(content: Text('已安装 ${entry.localizedDisplayName}')),
       );
       await _load(silent: true);
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(SnackBar(content: Text(pluginActionErrorMessage(error))));
     } finally {
-      if (mounted) {
+      if (mounted && epoch == _hostEpoch) {
         setState(() => _busyMarketKeys.remove(key));
       }
     }
@@ -399,22 +478,23 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
   ) async {
     final conn = _connection;
     if (conn == null || _busyPluginIds.contains(installed.id)) return;
+    final epoch = _hostEpoch;
     setState(() => _busyPluginIds.add(installed.id));
     try {
       final updated = await conn.plugins.update(id: installed.id);
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       setState(() => _upsertInstalledPlugin(updated));
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(content: Text('已更新 ${entry.localizedDisplayName}')),
       );
       await _load(silent: true);
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(SnackBar(content: Text(pluginActionErrorMessage(error))));
     } finally {
-      if (mounted) {
+      if (mounted && epoch == _hostEpoch) {
         setState(() => _busyPluginIds.remove(installed.id));
       }
     }
@@ -427,16 +507,19 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
     String? description,
     String? updateVersion,
   ) async {
-    final changed = await PluginDetailSheet.showInstalled(
-      context,
-      connectionListenable: widget.connectionListenable,
-      plugin: plugin,
-      displayNameOverride: displayName,
-      descriptionOverride: description,
-      iconUrl: match?.entry.iconUrl,
-      availableUpdateVersion: updateVersion,
+    final epoch = _hostEpoch;
+    final changed = await _bridge.runWithPinnedHostConnection(
+      (connectionListenable) => PluginDetailSheet.showInstalled(
+        context,
+        connectionListenable: connectionListenable,
+        plugin: plugin,
+        displayNameOverride: displayName,
+        descriptionOverride: description,
+        iconUrl: match?.entry.iconUrl,
+        availableUpdateVersion: updateVersion,
+      ),
     );
-    if (!mounted || changed != true) return;
+    if (!mounted || changed != true || epoch != _hostEpoch) return;
     await _load(silent: true);
   }
 
@@ -446,20 +529,28 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
     MobilePluginSummary? installed,
     bool hasUpdate,
   ) async {
-    final changed = await PluginDetailSheet.showMarketplace(
-      context,
-      connectionListenable: widget.connectionListenable,
-      marketplace: market,
-      entry: entry,
-      installed: installed,
-      hasUpdate: hasUpdate,
+    final epoch = _hostEpoch;
+    final changed = await _bridge.runWithPinnedHostConnection(
+      (connectionListenable) => PluginDetailSheet.showMarketplace(
+        context,
+        connectionListenable: connectionListenable,
+        marketplace: market,
+        entry: entry,
+        installed: installed,
+        hasUpdate: hasUpdate,
+      ),
     );
-    if (!mounted || changed != true) return;
+    if (!mounted || changed != true || epoch != _hostEpoch) return;
     await _load(silent: true);
   }
 
   void _onRefreshPressed() {
-    if (_connection == null || _refreshing || _loading) return;
+    if (_connection == null ||
+        _bridge.unavailableHost != null ||
+        _refreshing ||
+        _loading) {
+      return;
+    }
     unawaited(_load(refreshMarketplaces: _tab == _PluginTab.marketplace));
   }
 
@@ -469,13 +560,17 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
     final colors = theme.brightness == Brightness.dark
         ? pigcodeDark
         : pigcodeLight;
+    final unavailableHost = _bridge.unavailableHost;
+    final displayComputerName = _bridge.displayHostName(
+      fallback: widget.computerName,
+    );
 
     return Scaffold(
       backgroundColor: colors.background,
       appBar: AppBar(
         title: ManageAppBarTitle(
           title: '桌面插件',
-          computerName: widget.computerName,
+          computerName: displayComputerName,
         ),
         centerTitle: true,
         scrolledUnderElevation: 0,
@@ -509,7 +604,11 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
                   key: PluginManageScreen.refreshButtonKey,
                   tooltip: _tab == _PluginTab.marketplace ? '刷新插件市场' : '刷新插件列表',
                   padding: EdgeInsets.zero,
-                  onPressed: _connection == null || _refreshing || _loading
+                  onPressed:
+                      _connection == null ||
+                          unavailableHost != null ||
+                          _refreshing ||
+                          _loading
                       ? null
                       : _onRefreshPressed,
                   icon: _refreshing
@@ -534,15 +633,24 @@ class _PluginManageScreenState extends State<PluginManageScreen> {
         top: false,
         child: Column(
           children: [
-            if (_connection == null) const ManageOfflineBanner(),
-            _buildTopControls(context),
-            Expanded(
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator.adaptive())
-                  : _tab == _PluginTab.installed
-                  ? _buildInstalledTab(context)
-                  : _buildMarketplaceTab(context),
+            HostScopeBar(
+              hosts: _bridge.hosts,
+              selectedHostId: _bridge.selectedHostId,
+              onSelected: _bridge.selectHost,
             ),
+            if (_bridge.isRootOffline) const ManageOfflineBanner(),
+            if (unavailableHost != null)
+              Expanded(child: HostUnavailableNoticeCard(host: unavailableHost))
+            else ...[
+              _buildTopControls(context),
+              Expanded(
+                child: _loading
+                    ? const Center(child: CircularProgressIndicator.adaptive())
+                    : _tab == _PluginTab.installed
+                    ? _buildInstalledTab(context)
+                    : _buildMarketplaceTab(context),
+              ),
+            ],
           ],
         ),
       ),

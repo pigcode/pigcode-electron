@@ -5,11 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 
 import '../app_theme.dart';
+import '../host_scoped_id.dart';
 import '../mobile_glass.dart';
 import '../mobile_status_dot.dart';
 import '../theme_colors.dart';
 import '../timeline/timeline_tokens.dart';
 import '../workspace_icon.dart';
+import 'host_scope_bar.dart';
 import 'manage_form_widgets.dart';
 import 'manage_utils.dart';
 import 'schedule_editor_screen.dart';
@@ -69,6 +71,8 @@ class ScheduleManageScreen extends StatefulWidget {
   const ScheduleManageScreen({
     super.key,
     required this.connectionListenable,
+    this.hostsListenable,
+    this.initialHostId = localHostId,
     this.computerName,
     this.onOpenThread,
     this.initialProjects = const [],
@@ -93,6 +97,8 @@ class ScheduleManageScreen extends StatefulWidget {
       ValueKey('schedule-template-$templateId');
 
   final ValueListenable<MobileConnection?> connectionListenable;
+  final ValueListenable<MobileHostCatalog?>? hostsListenable;
+  final String initialHostId;
   final String? computerName;
   final void Function(String threadId)? onOpenThread;
   final List<MobileProjectSummary> initialProjects;
@@ -100,6 +106,8 @@ class ScheduleManageScreen extends StatefulWidget {
   static Future<void> open(
     BuildContext context, {
     required ValueListenable<MobileConnection?> connectionListenable,
+    ValueListenable<MobileHostCatalog?>? hostsListenable,
+    String initialHostId = localHostId,
     String? computerName,
     void Function(String threadId)? onOpenThread,
     List<MobileProjectSummary> initialProjects = const [],
@@ -107,6 +115,8 @@ class ScheduleManageScreen extends StatefulWidget {
     MaterialPageRoute<void>(
       builder: (_) => ScheduleManageScreen(
         connectionListenable: connectionListenable,
+        hostsListenable: hostsListenable,
+        initialHostId: initialHostId,
         computerName: computerName,
         onOpenThread: onOpenThread,
         initialProjects: initialProjects,
@@ -119,7 +129,9 @@ class ScheduleManageScreen extends StatefulWidget {
 }
 
 class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
+  late final HostScopeConnectionBridge _bridge;
   MobileConnection? _connection;
+  String _loadedHostId = localHostId;
   List<MobileSchedule> _schedules = const [];
   List<MobileProjectSummary> _projects = const [];
   bool _truncated = false;
@@ -130,25 +142,41 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
   final Set<String> _togglingIds = {};
   final Set<String> _runningIds = {};
   int _seq = 0;
+  int _hostEpoch = 0;
 
   @override
   void initState() {
     super.initState();
-    _connection = widget.connectionListenable.value;
-    _projects = List<MobileProjectSummary>.of(widget.initialProjects);
-    widget.connectionListenable.addListener(_onConnectionChanged);
-    unawaited(_load());
+    _bridge = HostScopeConnectionBridge(
+      connectionListenable: widget.connectionListenable,
+      hostsListenable: widget.hostsListenable,
+      initialHostId: widget.initialHostId,
+    );
+    _connection = _bridge.scopedConnection;
+    _loadedHostId = _bridge.selectedHostId;
+    _projects = _loadedHostId == widget.initialHostId
+        ? List<MobileProjectSummary>.of(widget.initialProjects)
+        : const [];
+    _bridge.addListener(_onBridgeChanged);
+    if (_bridge.unavailableHost != null) {
+      _loading = false;
+    } else {
+      unawaited(_load());
+    }
   }
 
   @override
   void didUpdateWidget(covariant ScheduleManageScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.connectionListenable != widget.connectionListenable) {
-      oldWidget.connectionListenable.removeListener(_onConnectionChanged);
-      widget.connectionListenable.addListener(_onConnectionChanged);
-      _onConnectionChanged();
+    if (oldWidget.connectionListenable != widget.connectionListenable ||
+        oldWidget.hostsListenable != widget.hostsListenable) {
+      _bridge.updateSources(
+        connectionListenable: widget.connectionListenable,
+        hostsListenable: widget.hostsListenable,
+      );
     }
     if (!listEquals(oldWidget.initialProjects, widget.initialProjects) &&
+        _bridge.selectedHostId == widget.initialHostId &&
         _projects.isEmpty &&
         widget.initialProjects.isNotEmpty) {
       _projects = List<MobileProjectSummary>.of(widget.initialProjects);
@@ -157,21 +185,68 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
 
   @override
   void dispose() {
-    widget.connectionListenable.removeListener(_onConnectionChanged);
+    _bridge.removeListener(_onBridgeChanged);
+    _bridge.dispose();
     super.dispose();
   }
 
-  void _onConnectionChanged() {
+  void _onBridgeChanged() {
     if (!mounted) return;
-    final next = widget.connectionListenable.value;
-    final reconnected = next != null && !identical(next, _connection);
-    setState(() => _connection = next);
-    if (reconnected) {
+    final nextConn = _bridge.scopedConnection;
+    final nextHostId = _bridge.selectedHostId;
+    final hostChanged = nextHostId != _loadedHostId;
+    final connChanged = nextConn != _connection;
+    final unavailableHost = _bridge.unavailableHost;
+    final rootOffline = nextConn == null && unavailableHost == null;
+    final shouldReload = nextConn != null && (hostChanged || connChanged);
+    if (hostChanged || nextConn == null) {
+      _seq++;
+    }
+    if (hostChanged || unavailableHost != null) {
+      _hostEpoch++;
+    }
+    setState(() {
+      _connection = nextConn;
+      _loadedHostId = nextHostId;
+      if (hostChanged) {
+        _schedules = const [];
+        _projects = nextHostId == widget.initialHostId
+            ? List<MobileProjectSummary>.of(widget.initialProjects)
+            : const [];
+        _truncated = false;
+        _refreshing = false;
+        _togglingIds.clear();
+        _runningIds.clear();
+        _loading = nextConn != null;
+        _error = rootOffline ? '电脑连接已断开，重连后将自动刷新。' : null;
+      } else if (unavailableHost != null) {
+        _loading = false;
+        _refreshing = false;
+        _error = null;
+        _togglingIds.clear();
+        _runningIds.clear();
+      } else if (rootOffline) {
+        _loading = false;
+        _refreshing = false;
+        if (_schedules.isEmpty) {
+          _error = '电脑连接已断开，重连后将自动刷新。';
+        }
+      }
+    });
+    if (shouldReload) {
       unawaited(_load());
     }
   }
 
   Future<void> _load({bool silent = false}) async {
+    if (_bridge.unavailableHost != null) {
+      setState(() {
+        _loading = false;
+        _refreshing = false;
+        _error = null;
+      });
+      return;
+    }
     final conn = _connection;
     final seq = ++_seq;
     setState(() {
@@ -191,7 +266,7 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
     }
 
     if (_projects.isEmpty) {
-      unawaited(_loadProjects(conn));
+      unawaited(_loadProjects(conn, seq: seq));
     }
 
     try {
@@ -213,7 +288,7 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
     }
   }
 
-  Future<void> _loadProjects(MobileConnection conn) async {
+  Future<void> _loadProjects(MobileConnection conn, {required int seq}) async {
     List<MobileProjectSummary>? loaded;
     if (connectionSupportsProjectManage(conn)) {
       try {
@@ -240,7 +315,7 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
         } catch (_) {}
       }
     }
-    if (!mounted || loaded == null) return;
+    if (!mounted || loaded == null || seq != _seq) return;
     setState(() => _projects = loaded!);
   }
 
@@ -264,30 +339,38 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
     MobileSchedule? schedule,
     _ScheduleTemplate? template,
   }) async {
-    final changed = await ScheduleEditorScreen.open(
-      context,
-      connectionListenable: widget.connectionListenable,
-      computerName: widget.computerName,
-      schedule: schedule,
-      projects: _projects,
-      initialTitle: template?.title,
-      initialPrompt: template?.prompt,
-      initialRule: template?.rule,
+    if (_connection == null) return;
+    final epoch = _hostEpoch;
+    final displayHostName = _bridge.displayHostName(
+      fallback: widget.computerName,
     );
-    if (!mounted || changed != true) return;
+    final changed = await _bridge.runWithPinnedHostConnection(
+      (connectionListenable) => ScheduleEditorScreen.open(
+        context,
+        connectionListenable: connectionListenable,
+        computerName: displayHostName,
+        schedule: schedule,
+        projects: _projects,
+        initialTitle: template?.title,
+        initialPrompt: template?.prompt,
+        initialRule: template?.rule,
+      ),
+    );
+    if (!mounted || changed != true || epoch != _hostEpoch) return;
     await _load(silent: true);
   }
 
   Future<void> _toggleSchedule(MobileSchedule schedule, bool enabled) async {
     final conn = _connection;
     if (conn == null || _togglingIds.contains(schedule.id)) return;
+    final epoch = _hostEpoch;
     setState(() => _togglingIds.add(schedule.id));
     try {
       final updated = await conn.schedules.update(
         id: schedule.id,
         enabled: enabled,
       );
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       setState(() {
         _togglingIds.remove(schedule.id);
         _schedules = [
@@ -295,7 +378,7 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
         ];
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       setState(() => _togglingIds.remove(schedule.id));
       ScaffoldMessenger.maybeOf(
         context,
@@ -306,10 +389,11 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
   Future<void> _runNow(MobileSchedule schedule) async {
     final conn = _connection;
     if (conn == null || _runningIds.contains(schedule.id)) return;
+    final epoch = _hostEpoch;
     setState(() => _runningIds.add(schedule.id));
     try {
       final result = await conn.schedules.runNow(id: schedule.id);
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       setState(() => _runningIds.remove(schedule.id));
       final message = switch (result.status) {
         MobileScheduleRunNowStatus.started => '任务开始了',
@@ -324,7 +408,7 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
         unawaited(_load(silent: true));
       }
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       setState(() => _runningIds.remove(schedule.id));
       ScaffoldMessenger.maybeOf(
         context,
@@ -332,12 +416,22 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
     }
   }
 
-  Future<void> _openRuns(MobileSchedule schedule) => ScheduleRunsSheet.show(
-    context,
-    connectionListenable: widget.connectionListenable,
-    schedule: schedule,
-    onOpenThread: widget.onOpenThread,
-  );
+  Future<void> _openRuns(MobileSchedule schedule) {
+    final targetHostId = _bridge.selectedHostId;
+    return _bridge.runWithPinnedHostConnection(
+      hostId: targetHostId,
+      (connectionListenable) => ScheduleRunsSheet.show(
+        context,
+        connectionListenable: connectionListenable,
+        schedule: schedule,
+        onOpenThread: widget.onOpenThread == null
+            ? null
+            : (threadId) => widget.onOpenThread!(
+                HostScopedId(targetHostId, threadId).wireThreadId,
+              ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -345,13 +439,17 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
     final colors = theme.brightness == Brightness.dark
         ? pigcodeDark
         : pigcodeLight;
+    final unavailableHost = _bridge.unavailableHost;
+    final displayComputerName = _bridge.displayHostName(
+      fallback: widget.computerName,
+    );
 
     return Scaffold(
       backgroundColor: colors.background,
       appBar: AppBar(
         title: ManageAppBarTitle(
           title: '定时任务',
-          computerName: widget.computerName,
+          computerName: displayComputerName,
         ),
         centerTitle: true,
         scrolledUnderElevation: 0,
@@ -385,7 +483,10 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
                   key: ScheduleManageScreen.refreshButtonKey,
                   tooltip: '刷新',
                   padding: EdgeInsets.zero,
-                  onPressed: _connection == null || _refreshing
+                  onPressed:
+                      _connection == null ||
+                          unavailableHost != null ||
+                          _refreshing
                       ? null
                       : () => unawaited(_load(silent: true)),
                   icon: _refreshing
@@ -409,7 +510,7 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
                   key: ScheduleManageScreen.createButtonKey,
                   tooltip: '新建任务',
                   padding: EdgeInsets.zero,
-                  onPressed: _connection == null
+                  onPressed: _connection == null || unavailableHost != null
                       ? null
                       : () => unawaited(_openEditor()),
                   icon: const WorkspaceIcon(WorkspaceGlyph.plus, size: 20),
@@ -427,8 +528,17 @@ class _ScheduleManageScreenState extends State<ScheduleManageScreen> {
         top: false,
         child: Column(
           children: [
-            if (_connection == null) const ManageOfflineBanner(),
-            Expanded(child: _buildBody(context)),
+            HostScopeBar(
+              hosts: _bridge.hosts,
+              selectedHostId: _bridge.selectedHostId,
+              onSelected: _bridge.selectHost,
+            ),
+            if (_bridge.isRootOffline) const ManageOfflineBanner(),
+            Expanded(
+              child: unavailableHost != null
+                  ? HostUnavailableNoticeCard(host: unavailableHost)
+                  : _buildBody(context),
+            ),
           ],
         ),
       ),

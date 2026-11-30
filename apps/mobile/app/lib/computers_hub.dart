@@ -5,6 +5,8 @@ import 'package:pigcode_client/pigcode_client.dart';
 import 'package:pigcode_transport/pigcode_transport.dart';
 
 import 'app_theme.dart';
+import 'host_scoped_id.dart';
+import 'logical_projects.dart';
 import 'mobile_glass.dart';
 import 'mobile_sheet.dart';
 import 'mobile_status_dot.dart';
@@ -32,6 +34,7 @@ class ComputersHub extends StatefulWidget {
     required this.onRefreshComputer,
     required this.onSelectComputer,
     required this.onOpenInboxItem,
+    this.onOpenScopedThread,
     required this.onForgetComputer,
     required this.onScanPair,
     this.onDismissFeedback,
@@ -62,6 +65,8 @@ class ComputersHub extends StatefulWidget {
   final Future<void> Function(ComputerProfile computer) onRefreshComputer;
   final ValueChanged<ComputerProfile> onSelectComputer;
   final ValueChanged<CrossComputerInboxItem> onOpenInboxItem;
+  final void Function(ComputerProfile computer, HostScopedId threadRef)?
+  onOpenScopedThread;
   final ValueChanged<ComputerProfile> onForgetComputer;
   final VoidCallback onScanPair;
   final VoidCallback? onDismissFeedback;
@@ -517,7 +522,13 @@ class _ComputersHubState extends State<ComputersHub>
                 _filter = CrossComputerFilter.all;
                 _computerScopeKey = null;
               }),
-              onOpenItem: widget.onOpenInboxItem,
+              onOpenItem: (entry) {
+                widget.onOpenInboxItem(entry);
+                widget.onOpenScopedThread?.call(
+                  entry.computer,
+                  entry.threadRef,
+                );
+              },
             ),
           ),
 
@@ -1051,13 +1062,23 @@ class _InboxRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
     final item = entry.item;
     final tag = _tag;
     final preview = item.pendingPreview?.trim();
     final updatedLabel = _relativeIsoTime(item.updatedAt);
+    final hostId = item.hostId;
+    final hostName = item.hostName?.trim();
+    final hasHostBadge =
+        hostId != null &&
+        hostId.isNotEmpty &&
+        hostName != null &&
+        hostName.isNotEmpty;
 
     return InkWell(
-      key: ValueKey('inbox-${entry.computer.computerKey}-${item.threadId}'),
+      key: ValueKey(
+        'inbox-${entry.computer.computerKey}-${entry.threadRef.wireThreadId}',
+      ),
       onTap: onTap,
       hoverColor: colors.hover,
       splashColor: colors.selected,
@@ -1175,8 +1196,43 @@ class _InboxRow extends StatelessWidget {
                             ),
                           ],
                         ),
+                      if (hasHostBadge)
+                        Row(
+                          key: ValueKey('summary-item-host-badge-$hostId'),
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox.square(
+                              dimension: 6,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: hostBadgeDisplayColor(
+                                    item.badgeColor ??
+                                        MobileHostBadgeColor.blue,
+                                    brightness,
+                                  ),
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 110),
+                              child: Text(
+                                hostName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                  color: colors.secondaryText,
+                                  locale: const Locale('zh', 'CN'),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       Text(
-                        showComputerName
+                        (showComputerName || hasHostBadge)
                             ? '· ${item.projectName}'
                             : item.projectName,
                         maxLines: 1,

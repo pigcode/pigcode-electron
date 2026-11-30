@@ -163,6 +163,8 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
       ValueNotifier<MobileConnection?>(
         widget.connected ? widget.connection : null,
       );
+  late final ValueNotifier<MobileHostCatalog?> _hostsNotifier =
+      ValueNotifier<MobileHostCatalog?>(null);
   bool _loadingCache = false;
   int _openThreadSeq = 0;
   OpenThreadRequest? _pendingOpenThread;
@@ -176,6 +178,17 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && !identical(_connectionNotifier.value, next)) {
         _connectionNotifier.value = next;
+      }
+    });
+  }
+
+  void _syncHostsNotifier(MobileHostCatalog? next) {
+    if (_hostsNotifier.value == next) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final latest = _latestLiveCatalog ?? _lastMultiHost?.catalog;
+      if (_hostsNotifier.value != latest) {
+        _hostsNotifier.value = latest;
       }
     });
   }
@@ -300,6 +313,7 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     _hostScopedSyncCallbacks.clear();
     _scopedConnections.clear();
     _connectionNotifier.dispose();
+    _hostsNotifier.dispose();
     super.dispose();
   }
 
@@ -322,9 +336,11 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     super.initState();
     _selectedThreadRef =
         widget.initialThreadRef ??
-        (widget.initialThreadId != null
-            ? HostScopedId.local(widget.initialThreadId!)
-            : null);
+        (widget.openReminder != null
+            ? reminderTargetThread(widget.openReminder!)
+            : (widget.initialThreadId != null
+                  ? HostScopedId.local(widget.initialThreadId!)
+                  : null));
     if (widget.openThreadRequest case final req?) {
       _pendingOpenThread = (
         id: ++_openThreadSeq,
@@ -347,6 +363,13 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     } else if (!widget.connected) {
       _latestLiveCatalog = null;
       _latestLiveCatalogOwner = null;
+    }
+    if (widget.initialThreadRef != oldWidget.initialThreadRef &&
+        widget.initialThreadRef != null) {
+      _selectedThreadRef = widget.initialThreadRef;
+    } else if (!identical(oldWidget.openReminder, widget.openReminder) &&
+        widget.openReminder != null) {
+      _selectedThreadRef = reminderTargetThread(widget.openReminder!);
     }
     if (!identical(oldWidget.cache, widget.cache)) {
       _lastMultiHost = null;
@@ -695,6 +718,10 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
             _connectionNotifier.value = null;
           }
         }
+        final nextCatalog = _latestLiveCatalog ?? _lastMultiHost?.catalog;
+        if (_hostsNotifier.value != nextCatalog) {
+          _hostsNotifier.value = nextCatalog;
+        }
         _syncHostScopedScreensNow();
       });
     }
@@ -714,8 +741,11 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
     final activeMultiHost =
         mergedLive ??
         _lastMultiHost?.asOffline(error: connected ? data?.error : null);
+    _syncHostsNotifier(_latestLiveCatalog ?? _lastMultiHost?.catalog);
     _scheduleSyncHostScopedScreens();
-    _reportSidebarIfChanged();
+    if (!widget.connected || mergedLive != null) {
+      _reportSidebarIfChanged();
+    }
     _reportActiveHostIfChanged(connected ? connection : null, activeMultiHost);
     final draftLink = online && connection?.supportsDraftCommands == true
         ? connection
@@ -883,12 +913,21 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
                 unawaited(_openSwitchComputerSheet(viewContext, computerName))
           : null,
       onOpenSchedules: () {
+        final initialHostId = _selectedThreadRef?.hostId ?? localHostId;
+        _connectionNotifier.value = connected ? connection : null;
+        _hostsNotifier.value = _latestLiveCatalog ?? _lastMultiHost?.catalog;
+        final initialProjects = initialHostId == localHostId
+            ? (_lastSidebar?.projects ?? const <MobileProjectSummary>[])
+            : (activeMultiHost?.entryOf(initialHostId)?.snapshot?.projects ??
+                  const <MobileProjectSummary>[]);
         unawaited(
           ScheduleManageScreen.open(
             context,
             connectionListenable: _connectionNotifier,
+            hostsListenable: _hostsNotifier,
+            initialHostId: initialHostId,
             computerName: computerName,
-            initialProjects: _lastSidebar?.projects ?? const [],
+            initialProjects: initialProjects,
             onOpenThread: (threadId) {
               if (mounted) {
                 Navigator.of(context).popUntil((route) => route.isFirst);
@@ -907,28 +946,43 @@ class _MobileWorkspaceState extends ConsumerState<MobileWorkspace> {
         );
       },
       onOpenPlugins: () {
+        final initialHostId = _selectedThreadRef?.hostId ?? localHostId;
+        _connectionNotifier.value = connected ? connection : null;
+        _hostsNotifier.value = _latestLiveCatalog ?? _lastMultiHost?.catalog;
         unawaited(
           PluginManageScreen.open(
             context,
             connectionListenable: _connectionNotifier,
+            hostsListenable: _hostsNotifier,
+            initialHostId: initialHostId,
             computerName: computerName,
           ),
         );
       },
       onOpenAgents: () {
+        final initialHostId = _selectedThreadRef?.hostId ?? localHostId;
+        _connectionNotifier.value = connected ? connection : null;
+        _hostsNotifier.value = _latestLiveCatalog ?? _lastMultiHost?.catalog;
         unawaited(
           AgentManageScreen.open(
             context,
             connectionListenable: _connectionNotifier,
+            hostsListenable: _hostsNotifier,
+            initialHostId: initialHostId,
             computerName: computerName,
           ),
         );
       },
       onOpenProjects: () {
+        final initialHostId = _selectedThreadRef?.hostId ?? localHostId;
+        _connectionNotifier.value = connected ? connection : null;
+        _hostsNotifier.value = _latestLiveCatalog ?? _lastMultiHost?.catalog;
         unawaited(
           ProjectManageScreen.open(
             context,
             connectionListenable: _connectionNotifier,
+            hostsListenable: _hostsNotifier,
+            initialHostId: initialHostId,
             computerName: computerName,
           ),
         );

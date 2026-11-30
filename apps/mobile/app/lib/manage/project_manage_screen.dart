@@ -11,6 +11,7 @@ import '../mobile_sheet.dart';
 import '../theme_colors.dart';
 import '../timeline/timeline_tokens.dart';
 import '../workspace_icon.dart';
+import 'host_scope_bar.dart';
 import 'manage_form_widgets.dart';
 import 'manage_utils.dart';
 import 'project_directory_picker_screen.dart';
@@ -23,6 +24,8 @@ class ProjectManageScreen extends StatefulWidget {
   const ProjectManageScreen({
     super.key,
     required this.connectionListenable,
+    this.hostsListenable,
+    this.initialHostId = localHostId,
     this.computerName,
   });
 
@@ -31,16 +34,22 @@ class ProjectManageScreen extends StatefulWidget {
       ValueKey('project-manage-tile-$projectId');
 
   final ValueListenable<MobileConnection?> connectionListenable;
+  final ValueListenable<MobileHostCatalog?>? hostsListenable;
+  final String initialHostId;
   final String? computerName;
 
   static Future<void> open(
     BuildContext context, {
     required ValueListenable<MobileConnection?> connectionListenable,
+    ValueListenable<MobileHostCatalog?>? hostsListenable,
+    String initialHostId = localHostId,
     String? computerName,
   }) => Navigator.of(context).push<void>(
     MaterialPageRoute<void>(
       builder: (_) => ProjectManageScreen(
         connectionListenable: connectionListenable,
+        hostsListenable: hostsListenable,
+        initialHostId: initialHostId,
         computerName: computerName,
       ),
     ),
@@ -51,48 +60,100 @@ class ProjectManageScreen extends StatefulWidget {
 }
 
 class _ProjectManageScreenState extends State<ProjectManageScreen> {
+  late final HostScopeConnectionBridge _bridge;
   MobileConnection? _connection;
+  String _loadedHostId = localHostId;
   List<MobileManagedProject> _projects = const [];
   bool _loading = true;
   bool _working = false;
   String? _error;
   int _seq = 0;
+  int _hostEpoch = 0;
 
   @override
   void initState() {
     super.initState();
-    _connection = widget.connectionListenable.value;
-    widget.connectionListenable.addListener(_onConnectionChanged);
-    unawaited(_load());
+    _bridge = HostScopeConnectionBridge(
+      connectionListenable: widget.connectionListenable,
+      hostsListenable: widget.hostsListenable,
+      initialHostId: widget.initialHostId,
+    );
+    _connection = _bridge.scopedConnection;
+    _loadedHostId = _bridge.selectedHostId;
+    _bridge.addListener(_onBridgeChanged);
+    if (_bridge.unavailableHost != null) {
+      _loading = false;
+    } else {
+      unawaited(_load());
+    }
   }
 
   @override
   void didUpdateWidget(covariant ProjectManageScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.connectionListenable != widget.connectionListenable) {
-      oldWidget.connectionListenable.removeListener(_onConnectionChanged);
-      widget.connectionListenable.addListener(_onConnectionChanged);
-      _onConnectionChanged();
+    if (oldWidget.connectionListenable != widget.connectionListenable ||
+        oldWidget.hostsListenable != widget.hostsListenable) {
+      _bridge.updateSources(
+        connectionListenable: widget.connectionListenable,
+        hostsListenable: widget.hostsListenable,
+      );
     }
   }
 
   @override
   void dispose() {
-    widget.connectionListenable.removeListener(_onConnectionChanged);
+    _bridge.removeListener(_onBridgeChanged);
+    _bridge.dispose();
     super.dispose();
   }
 
-  void _onConnectionChanged() {
+  void _onBridgeChanged() {
     if (!mounted) return;
-    final next = widget.connectionListenable.value;
-    final reconnected = next != null && !identical(next, _connection);
-    setState(() => _connection = next);
-    if (reconnected) {
+    final nextConn = _bridge.scopedConnection;
+    final nextHostId = _bridge.selectedHostId;
+    final hostChanged = nextHostId != _loadedHostId;
+    final connChanged = nextConn != _connection;
+    final unavailableHost = _bridge.unavailableHost;
+    final rootOffline = nextConn == null && unavailableHost == null;
+    final shouldReload = nextConn != null && (hostChanged || connChanged);
+    if (hostChanged || nextConn == null) {
+      _seq++;
+    }
+    if (hostChanged || unavailableHost != null) {
+      _hostEpoch++;
+    }
+    setState(() {
+      _connection = nextConn;
+      _loadedHostId = nextHostId;
+      if (hostChanged) {
+        _projects = const [];
+        _working = false;
+        _loading = nextConn != null;
+        _error = rootOffline ? '电脑连接已断开，重连后将自动刷新。' : null;
+      } else if (unavailableHost != null) {
+        _loading = false;
+        _working = false;
+        _error = null;
+      } else if (rootOffline) {
+        _loading = false;
+        if (_projects.isEmpty) {
+          _error = '电脑连接已断开，重连后将自动刷新。';
+        }
+      }
+    });
+    if (shouldReload) {
       unawaited(_load());
     }
   }
 
   Future<void> _load() async {
+    if (_bridge.unavailableHost != null) {
+      setState(() {
+        _loading = false;
+        _error = null;
+      });
+      return;
+    }
     final conn = _connection;
     final seq = ++_seq;
     setState(() {
@@ -123,11 +184,15 @@ class _ProjectManageScreenState extends State<ProjectManageScreen> {
   }
 
   Future<void> _openAdd() async {
-    final added = await ProjectDirectoryPickerScreen.open(
-      context,
-      connectionListenable: widget.connectionListenable,
+    if (_connection == null) return;
+    final epoch = _hostEpoch;
+    final added = await _bridge.runWithPinnedHostConnection(
+      (connectionListenable) => ProjectDirectoryPickerScreen.open(
+        context,
+        connectionListenable: connectionListenable,
+      ),
     );
-    if (!mounted || added == null) return;
+    if (!mounted || added == null || epoch != _hostEpoch) return;
     ScaffoldMessenger.maybeOf(
       context,
     )?.showSnackBar(SnackBar(content: Text('已添加项目「${added.name}」')));
@@ -135,6 +200,7 @@ class _ProjectManageScreenState extends State<ProjectManageScreen> {
   }
 
   Future<void> _showActions(MobileManagedProject project) async {
+    final epoch = _hostEpoch;
     final action = await showMobileSheet<_ProjectRowAction>(
       context,
       title: project.name,
@@ -161,16 +227,22 @@ class _ProjectManageScreenState extends State<ProjectManageScreen> {
         ],
       ),
     );
-    if (!mounted || action == null) return;
+    if (!mounted || action == null || epoch != _hostEpoch) return;
     switch (action) {
       case _ProjectRowAction.worktrees:
-        await showProjectWorktrees(
-          context,
-          connectionListenable: widget.connectionListenable,
-          projectId: project.id,
-          projectName: project.name,
-          computerName:
-              widget.computerName ?? _connection?.computerName ?? '主机',
+        if (_connection == null) return;
+        final displayHostName =
+            _bridge.displayHostName(fallback: widget.computerName) ??
+            _connection?.computerName ??
+            '主机';
+        await _bridge.runWithPinnedHostConnection(
+          (connectionListenable) => showProjectWorktrees(
+            context,
+            connectionListenable: connectionListenable,
+            projectId: project.id,
+            projectName: project.name,
+            computerName: displayHostName,
+          ),
         );
       case _ProjectRowAction.rename:
         await _renameProject(project);
@@ -182,52 +254,59 @@ class _ProjectManageScreenState extends State<ProjectManageScreen> {
   Future<void> _renameProject(MobileManagedProject project) async {
     final conn = _connection;
     if (conn == null || _working) return;
+    final epoch = _hostEpoch;
     final nextName = await showRenameProjectDialog(
       context,
       currentName: project.name,
     );
-    if (!mounted || nextName == null || nextName == project.name) return;
+    if (!mounted ||
+        nextName == null ||
+        nextName == project.name ||
+        epoch != _hostEpoch) {
+      return;
+    }
     setState(() => _working = true);
     try {
       await conn.projects.rename(projectId: project.id, name: nextName);
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(const SnackBar(content: Text('项目已重命名')));
       await _load();
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(SnackBar(content: Text(manageErrorMessage(error))));
     } finally {
-      if (mounted) setState(() => _working = false);
+      if (mounted && epoch == _hostEpoch) setState(() => _working = false);
     }
   }
 
   Future<void> _removeProject(MobileManagedProject project) async {
     final conn = _connection;
     if (conn == null || _working) return;
+    final epoch = _hostEpoch;
     final confirmed = await confirmRemoveProjectDialog(
       context,
       projectName: project.name,
     );
-    if (!mounted || !confirmed) return;
+    if (!mounted || !confirmed || epoch != _hostEpoch) return;
     setState(() => _working = true);
     try {
       await conn.projects.remove(projectId: project.id);
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(SnackBar(content: Text('已移除项目「${project.name}」')));
       await _load();
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || epoch != _hostEpoch) return;
       ScaffoldMessenger.maybeOf(
         context,
       )?.showSnackBar(SnackBar(content: Text(manageErrorMessage(error))));
     } finally {
-      if (mounted) setState(() => _working = false);
+      if (mounted && epoch == _hostEpoch) setState(() => _working = false);
     }
   }
 
@@ -237,13 +316,17 @@ class _ProjectManageScreenState extends State<ProjectManageScreen> {
     final colors = theme.brightness == Brightness.dark
         ? pigcodeDark
         : pigcodeLight;
+    final unavailableHost = _bridge.unavailableHost;
+    final displayComputerName = _bridge.displayHostName(
+      fallback: widget.computerName,
+    );
 
     return Scaffold(
       backgroundColor: colors.background,
       appBar: AppBar(
         title: ManageAppBarTitle(
           title: '项目管理',
-          computerName: widget.computerName,
+          computerName: displayComputerName,
         ),
         centerTitle: true,
         scrolledUnderElevation: 0,
@@ -277,7 +360,10 @@ class _ProjectManageScreenState extends State<ProjectManageScreen> {
                   key: ProjectManageScreen.addButtonKey,
                   tooltip: '添加项目',
                   padding: EdgeInsets.zero,
-                  onPressed: _connection == null || _working ? null : _openAdd,
+                  onPressed:
+                      _connection == null || unavailableHost != null || _working
+                      ? null
+                      : _openAdd,
                   icon: const WorkspaceIcon(WorkspaceGlyph.plus, size: 20),
                 ),
               ),
@@ -293,9 +379,16 @@ class _ProjectManageScreenState extends State<ProjectManageScreen> {
         top: false,
         child: Column(
           children: [
-            if (_connection == null) const ManageOfflineBanner(),
+            HostScopeBar(
+              hosts: _bridge.hosts,
+              selectedHostId: _bridge.selectedHostId,
+              onSelected: _bridge.selectHost,
+            ),
+            if (_bridge.isRootOffline) const ManageOfflineBanner(),
             Expanded(
-              child: _loading
+              child: unavailableHost != null
+                  ? HostUnavailableNoticeCard(host: unavailableHost)
+                  : _loading
                   ? const Center(child: CircularProgressIndicator.adaptive())
                   : _error != null
                   ? Center(
