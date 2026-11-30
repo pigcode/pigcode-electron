@@ -30,6 +30,7 @@ export function PairingSettings({ deps, relayReady }: { deps: CoreDeps; relayRea
   const [revoking, setRevoking] = useState<MobilePairingView["devices"][number] | null>(null)
   const [revokeStatus, setRevokeStatus] = useState<MobileRevokeResult["status"]>()
   const [qr, setQr] = useState<{ value: string; data: string | null }>()
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle")
   const [previewEnabled, setPreviewEnabled] = useState<boolean | null>(null)
   const [previewSaving, setPreviewSaving] = useState(false)
   const [previewError, setPreviewError] = useState(false)
@@ -37,6 +38,7 @@ export function PairingSettings({ deps, relayReady }: { deps: CoreDeps; relayRea
   const mounted = useRef(false)
   const revision = useRef(0)
   const pending = useRef(false)
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   function acceptView(next: MobilePairingView) {
     attemptId.current = next.attempt?.id ?? null
@@ -110,6 +112,11 @@ export function PairingSettings({ deps, relayReady }: { deps: CoreDeps; relayRea
 
   const qrValue = view?.attempt?.qr
   useEffect(() => {
+    setCopyState("idle")
+    if (copyTimer.current) {
+      clearTimeout(copyTimer.current)
+      copyTimer.current = null
+    }
     let active = true
     if (qrValue) {
       void QRCode.toDataURL(qrValue, { errorCorrectionLevel: "L", width: 280 }).then(
@@ -123,8 +130,29 @@ export function PairingSettings({ deps, relayReady }: { deps: CoreDeps; relayRea
     }
     return () => {
       active = false
+      if (copyTimer.current) {
+        clearTimeout(copyTimer.current)
+        copyTimer.current = null
+      }
     }
   }, [qrValue])
+
+  async function copyPairingCode() {
+    if (!qrValue) return
+    try {
+      await navigator.clipboard.writeText(qrValue)
+      if (!mounted.current) return
+      setCopyState("copied")
+    } catch {
+      if (!mounted.current) return
+      setCopyState("failed")
+    }
+    if (copyTimer.current) clearTimeout(copyTimer.current)
+    copyTimer.current = setTimeout(() => {
+      copyTimer.current = null
+      if (mounted.current) setCopyState("idle")
+    }, 1500)
+  }
 
   async function change(operation: () => Promise<unknown>) {
     if (pending.current) return
@@ -224,6 +252,20 @@ export function PairingSettings({ deps, relayReady }: { deps: CoreDeps; relayRea
             <img src={qr.data} width={280} height={280} alt={t("settings.pairing.qr")} />
           </SettingRow>
         )}
+        {qrValue && !candidate && (
+          <SettingRow
+            title={t("settings.pairing.copyCode")}
+            description={t("settings.pairing.copyHint")}
+          >
+            <Button size="sm" variant="ghost" onClick={() => void copyPairingCode()}>
+              {copyState === "copied"
+                ? t("settings.pairing.copied")
+                : copyState === "failed"
+                  ? t("settings.pairing.copyFailed")
+                  : t("settings.pairing.copyCode")}
+            </Button>
+          </SettingRow>
+        )}
         {attempt && candidate && (
           <SettingRow
             title={candidate.name}
@@ -268,11 +310,20 @@ export function PairingSettings({ deps, relayReady }: { deps: CoreDeps; relayRea
                       new Date(device.lastConnectedAt).toLocaleString(),
                     ),
                 device.needsRelayUpdate ? t("settings.pairing.updatePending") : undefined,
-                t(device.pushRegistered ? "settings.pairing.pushRegistered" : "settings.pairing.pushUnregistered"),
+                t(
+                  device.pushRegistered
+                    ? "settings.pairing.pushRegistered"
+                    : "settings.pairing.pushUnregistered",
+                ),
                 device.reminders
-                  ? t("settings.pairing.remindersSynced").replace("{time}", new Date(device.reminders.syncedAt).toLocaleString())
+                  ? t("settings.pairing.remindersSynced").replace(
+                      "{time}",
+                      new Date(device.reminders.syncedAt).toLocaleString(),
+                    )
                   : t("settings.pairing.remindersNotSynced"),
-                device.reminders?.enabled === false ? t("settings.pairing.deviceRemindersOff") : undefined,
+                device.reminders?.enabled === false
+                  ? t("settings.pairing.deviceRemindersOff")
+                  : undefined,
               ]
                 .filter(Boolean)
                 .join(" · ")}

@@ -5,6 +5,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart'
     show listEquals, setEquals, visibleForTesting;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:pigcode_client/pigcode_client.dart';
@@ -1163,19 +1164,116 @@ class _ComputersPageState extends ConsumerState<ComputersPage>
 }
 
 class ScanPage extends StatefulWidget {
-  const ScanPage({super.key});
+  const ScanPage({super.key, this.readClipboard, this.scannerBuilder});
+
+  static const pasteButtonKey = ValueKey('scan-paste-pairing-code');
+  static const pasteInputKey = ValueKey('scan-paste-pairing-input');
+  static const pasteSubmitKey = ValueKey('scan-paste-pairing-submit');
+  static const pasteReadClipboardKey = ValueKey('scan-paste-read-clipboard');
+
+  final Future<String?> Function()? readClipboard;
+  final Widget Function(
+    BuildContext context,
+    VoidCallback openPasteDialog,
+    ValueChanged<String> onCode,
+  )?
+  scannerBuilder;
+
   @override
   State<ScanPage> createState() => _ScanPageState();
 }
 
 class _ScanPageState extends State<ScanPage> {
-  final _scanner = MobileScannerController(formats: [BarcodeFormat.qrCode]);
+  MobileScannerController? _scanner;
   bool _finished = false;
+  bool _pasteDialogOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.scannerBuilder == null) {
+      _scanner = MobileScannerController(formats: [BarcodeFormat.qrCode]);
+    }
+  }
 
   @override
   void dispose() {
-    unawaited(_scanner.dispose());
+    final scanner = _scanner;
+    if (scanner != null) unawaited(scanner.dispose());
     super.dispose();
+  }
+
+  void _finishWithCode(String code) {
+    final trimmed = code.trim();
+    if (_finished || trimmed.isEmpty || !mounted) return;
+    _finished = true;
+    Navigator.of(context).pop(trimmed);
+  }
+
+  Future<String?> _readClipboardText() async {
+    final reader = widget.readClipboard;
+    if (reader != null) return reader();
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    return data?.text;
+  }
+
+  Future<void> _openPasteDialog() async {
+    if (_finished || _pasteDialogOpen || !mounted) return;
+    _pasteDialogOpen = true;
+    String? submitted;
+    try {
+      submitted = await showDialog<String>(
+        context: context,
+        builder: (_) =>
+            _PastePairingCodeDialog(readClipboard: _readClipboardText),
+      );
+    } finally {
+      _pasteDialogOpen = false;
+    }
+    if (submitted != null && submitted.isNotEmpty) {
+      _finishWithCode(submitted);
+    }
+  }
+
+  Widget _buildCameraUnavailable(BuildContext context) {
+    final palette = Theme.of(context).brightness == Brightness.dark
+        ? pigcodeDark
+        : pigcodeLight;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 320),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.no_photography_outlined,
+                size: 40,
+                color: palette.muted,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                '相机不可用。请在系统设置允许 Pigcode 使用相机，或直接粘贴电脑端复制的配对码。',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 14,
+                  height: 1.5,
+                  color: palette.secondaryText,
+                  locale: const Locale('zh', 'CN'),
+                ),
+              ),
+              const SizedBox(height: 18),
+              FilledButton.icon(
+                onPressed: () => unawaited(_openPasteDialog()),
+                icon: const Icon(Icons.content_paste_rounded, size: 18),
+                label: const Text('粘贴配对码'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -1190,29 +1288,157 @@ class _ScanPageState extends State<ScanPage> {
           child: const SizedBox.square(dimension: 40, child: BackButton()),
         ),
       ),
-    ),
-    body: SafeArea(
-      child: MobileScanner(
-        controller: _scanner,
-        errorBuilder: (_, _) => const Center(
-          child: Padding(
-            padding: EdgeInsets.all(16),
-            child: Text('相机不可用。请在系统设置允许 Pigcode 使用相机。'),
+      actions: [
+        Padding(
+          padding: const EdgeInsetsDirectional.only(end: 10),
+          child: TextButton(
+            key: ScanPage.pasteButtonKey,
+            onPressed: () => unawaited(_openPasteDialog()),
+            child: const Text('粘贴配对码'),
           ),
         ),
-        onDetect: (capture) {
-          if (_finished) return;
-          for (final barcode in capture.barcodes) {
-            final text = barcode.rawValue;
-            if (text == null) continue;
-            _finished = true;
-            Navigator.of(context).pop(text);
-            break;
-          }
-        },
-      ),
+      ],
+    ),
+    body: SafeArea(
+      child: widget.scannerBuilder != null
+          ? widget.scannerBuilder!(
+              context,
+              () => unawaited(_openPasteDialog()),
+              _finishWithCode,
+            )
+          : MobileScanner(
+              controller: _scanner!,
+              errorBuilder: (context, _) => _buildCameraUnavailable(context),
+              onDetect: (capture) {
+                if (_finished) return;
+                for (final barcode in capture.barcodes) {
+                  final text = barcode.rawValue;
+                  if (text == null) continue;
+                  _finishWithCode(text);
+                  break;
+                }
+              },
+            ),
     ),
   );
+}
+
+class _PastePairingCodeDialog extends StatefulWidget {
+  const _PastePairingCodeDialog({required this.readClipboard});
+
+  final Future<String?> Function() readClipboard;
+
+  @override
+  State<_PastePairingCodeDialog> createState() =>
+      _PastePairingCodeDialogState();
+}
+
+class _PastePairingCodeDialogState extends State<_PastePairingCodeDialog> {
+  final _controller = TextEditingController();
+  String? _notice;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    try {
+      final text = (await widget.readClipboard())?.trim();
+      if (!mounted) return;
+      if (text == null || text.isEmpty) {
+        setState(() => _notice = '剪贴板里没有可用文本。');
+        return;
+      }
+      _controller.text = text;
+      _controller.selection = TextSelection.collapsed(offset: text.length);
+      setState(() => _notice = null);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _notice = '无法读取剪贴板，请长按输入框手动粘贴。');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Theme.of(context).brightness == Brightness.dark
+        ? pigcodeDark
+        : pigcodeLight;
+    final hasValue = _controller.text.trim().isNotEmpty;
+    return MobileGlassDialog(
+      title: const Text('粘贴配对码'),
+      content: SizedBox(
+        width: 320,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '在电脑端打开「设置 → 手机连接」生成二维码后点击「复制配对码」，粘贴到这里即可继续核对 6 位确认码。',
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.45,
+                color: palette.secondaryText,
+                locale: const Locale('zh', 'CN'),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: ScanPage.pasteInputKey,
+              controller: _controller,
+              autofocus: true,
+              minLines: 2,
+              maxLines: 4,
+              onChanged: (_) => setState(() => _notice = null),
+              decoration: InputDecoration(
+                hintText: '粘贴配对码内容…',
+                isDense: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              style: const TextStyle(fontSize: 13),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                key: ScanPage.pasteReadClipboardKey,
+                onPressed: () => unawaited(_pasteFromClipboard()),
+                icon: const Icon(Icons.content_paste_rounded, size: 16),
+                label: const Text('从剪贴板读取'),
+              ),
+            ),
+            if (_notice != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                _notice!,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: palette.error,
+                  locale: const Locale('zh', 'CN'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: ScanPage.pasteSubmitKey,
+          onPressed: hasValue
+              ? () => Navigator.of(context).pop(_controller.text.trim())
+              : null,
+          child: const Text('继续配对'),
+        ),
+      ],
+    );
+  }
 }
 
 class _ShareSheetModal extends ConsumerStatefulWidget {

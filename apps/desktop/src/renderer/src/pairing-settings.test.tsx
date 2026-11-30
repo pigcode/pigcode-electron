@@ -99,3 +99,54 @@ describe("PairingSettings mobile preview toggle", () => {
     expect(toggle.getAttribute("aria-checked")).toBe("true")
   })
 })
+
+describe("PairingSettings copy pairing code", () => {
+  it("copies active attempt QR payload to clipboard and shows copied feedback", async () => {
+    const qrPayload = JSON.stringify({
+      v: 1,
+      address: "wss://relay.example.com/ws/v1/connect",
+      token: "tok_123",
+      computerKey: "key_abc",
+      computerName: "My Mac",
+      secret: "sec_xyz",
+    })
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const call = vi.fn<Connection["call"]>().mockImplementation(async (method) => {
+      if (method === "mobile.pairing") {
+        return {
+          status: "waiting",
+          attempt: {
+            id: "00000000-0000-4000-8000-000000000001",
+            qr: qrPayload,
+            expiresAt: Date.now() + 120_000,
+            candidate: null,
+          },
+          devices: [],
+        }
+      }
+      if (method === "mobile.preview.getSettings") {
+        return { enabled: true, desktopUrls: [] }
+      }
+      return {}
+    })
+
+    render(
+      <LocaleProvider locale="zh-CN">
+        <PairingSettings deps={makeDeps(call)} relayReady />
+      </LocaleProvider>,
+    )
+
+    const copyButton = await screen.findByRole("button", { name: "复制配对码" })
+    await userEvent.click(copyButton)
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(qrPayload)
+      expect(screen.getByRole("button", { name: "已复制" })).toBeTruthy()
+    })
+  })
+})
