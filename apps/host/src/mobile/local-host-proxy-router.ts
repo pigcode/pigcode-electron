@@ -15,6 +15,7 @@ import {
   bindBridgePort,
   buildMobileHostsList,
   errorForCloseCode,
+  filterProxyOpenFeatures,
   isForbiddenNestedHostMethod,
   parseRemoteHostEvent,
   remoteHostUnavailableError,
@@ -137,6 +138,12 @@ export class LocalHostMobileProxyBridge {
     }
   }
 
+  /** 本机主机名变更时，立即向所有已订阅 `hosts.subscribe` 的手机端推送最新 `hosts.changed`。 */
+  notifyLocalHostNameChanged(): void {
+    if (this.disposed) return
+    this.broadcastCatalogChanged()
+  }
+
   /** 释放所有手机代理会话、取消在途请求并分离桥接端口。 */
   dispose(): void {
     if (this.disposed) return
@@ -239,6 +246,10 @@ export class LocalHostMobileProxyBridge {
       if (error) this.closeChannel(channel, error, true)
     }
 
+    this.broadcastCatalogChanged()
+  }
+
+  private broadcastCatalogChanged(): void {
     const list = buildMobileHostsList(this.options.localHostName(), this.catalog)
     for (const peer of this.peers) {
       if (peer.closed || !peer.subscribed) continue
@@ -403,7 +414,7 @@ export class LocalHostMobileProxyBridge {
       hostId,
       deviceId: peer.deviceId,
       deviceName: peer.deviceName,
-      features: [...peer.features],
+      features: filterProxyOpenFeatures(peer.features),
     })
     if (!opened) {
       this.closeChannel(channel, new MobileRequestError("HOST_OFFLINE", undefined, true), false)

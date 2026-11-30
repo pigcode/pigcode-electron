@@ -1,9 +1,11 @@
 /** 本地主机 A 多主机代理的端口适配、协议错误映射与状态校验辅助函数。 */
 import {
   HOST_LOCAL_ID,
+  MOBILE_HOSTS_PROXY_FEATURE,
   mobileHostEventNotificationSchema,
   mobileHostsListResultSchema,
   mobileHostsMethods,
+  mobileReminderMethods,
   type HostBadgeColor,
   type HostConnectionStatus,
   type MobileHostDescriptor,
@@ -17,14 +19,34 @@ import { mobileErrorMessages, MobileRequestError, type MobileErrorCode } from ".
 const MAX_HOST_NAME_LEN = 80
 export const MAX_REMOTE_HOSTS = 63
 
-/** 单跳防护：禁止经由 `host.rpc` 递归调用多主机目录与代理路由方法。 */
-export const FORBIDDEN_REMOTE_METHODS: ReadonlySet<string> = new Set<string>(
-  Object.values(mobileHostsMethods),
-)
+/** 单跳防护：禁止经由 `host.rpc` 透传到远端主机 B 的多主机目录、代理路由与单跳本机直连控制方法。 */
+const FORBIDDEN_REMOTE_METHODS: ReadonlySet<string> = new Set<string>([
+  ...Object.values(mobileHostsMethods),
+  mobileReminderMethods.configure,
+  "relay.saveReceipt",
+])
 
-/** 判断方法是否属于禁止在 `host.rpc` 内部嵌套调用的多主机目录或代理路由命名空间。 */
+/** 单跳防护：发送 `proxy.open.features` 前预先剥离的单跳本机特性，与远端主机 B 防护保持对称。 */
+const SINGLE_HOP_FORBIDDEN_FEATURES: ReadonlySet<string> = new Set<string>([
+  MOBILE_HOSTS_PROXY_FEATURE,
+  "reminders.status",
+  "reminders.apns",
+  "relay.saveReceipt",
+])
+
+/** 判断方法是否属于禁止在 `host.rpc` 内部透传的单跳受限方法或命名空间。 */
 export function isForbiddenNestedHostMethod(method: string): boolean {
-  return method.startsWith("hosts.") || FORBIDDEN_REMOTE_METHODS.has(method)
+  return (
+    method.startsWith("host.") ||
+    method.startsWith("hosts.") ||
+    method.startsWith("reminders.") ||
+    FORBIDDEN_REMOTE_METHODS.has(method)
+  )
+}
+
+/** 发送 `proxy.open.features` 前剥离单跳本机特性，避免向远端主机 B 暴露多跳或直连控制能力。 */
+export function filterProxyOpenFeatures(features: readonly string[]): string[] {
+  return features.filter((feature) => !SINGLE_HOP_FORBIDDEN_FEATURES.has(feature))
 }
 
 /** 同时兼容 Electron MessagePortMain、Node worker_threads.MessagePort 与 Web MessagePort 的端口接口。 */

@@ -137,11 +137,13 @@ export class MobileConnections {
     return this.fallbackComputerName
   }
 
-  /** 设置并持久化当前主机展示名。 */
+  /** 设置并持久化当前主机展示名，并在名称变化时通知手机端刷新主机目录。 */
   setHostName(name: string): string {
     const trimmed = name.trim().slice(0, 80)
     if (!trimmed) throw new Error("host name cannot be empty")
+    const previous = this.hostName()
     this.ctx.settings.set(HOST_NAME_KEY, trimmed)
+    if (trimmed !== previous) this.remoteHostsBridge.notifyLocalHostNameChanged()
     return trimmed
   }
 

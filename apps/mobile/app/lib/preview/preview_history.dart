@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:pigcode_client/pigcode_client.dart';
+
 import '../mobile_secure_storage.dart';
 import 'preview_url_extractor.dart';
 
@@ -10,25 +12,42 @@ const previewHistoryLimit = 10;
 Future<T> _withPreviewHistory<T>(Future<T> Function() body) =>
     withComputerStorage(_previewHistoryMutex, body);
 
-/// 清除指定电脑的最近预览历史（用于删除电脑 / 撤销配对清理）。
+String _normalizePreviewHostId(String hostId) =>
+    hostId.isEmpty ? localHostId : hostId;
+
+String _previewHistoryKey(String computerKey, String hostId) {
+  final normalized = _normalizePreviewHostId(hostId);
+  if (normalized == localHostId) {
+    return '$_previewHistoryPrefix$computerKey';
+  }
+  return '$_previewHistoryPrefix$computerKey.host:$normalized';
+}
+
+/// 清除指定电脑（含本地主机与所有远程代理主机）的最近预览历史（用于删除电脑 / 撤销配对清理）。
 Future<void> clearComputerPreviewHistory(String computerKey) =>
     _withPreviewHistory(() async {
       await mobileSecureStorage.delete(
         key: '$_previewHistoryPrefix$computerKey',
       );
+      await deleteSecurePrefix('$_previewHistoryPrefix$computerKey.');
     });
 
 /// 重装初始化时清理所有残留的本机预览历史。
 Future<void> clearPreviewHistoryOnInstall() =>
     _withPreviewHistory(() => deleteSecurePrefix(_previewHistoryPrefix));
 
-/// 按 `computerKey` 隔离持久化最近打开过的最多 [previewHistoryLimit] 条本机预览地址。
+/// 按 `(computerKey, hostId)` 隔离持久化最近打开过的最多 [previewHistoryLimit] 条本机预览地址。
+///
+/// 本地主机（[localHostId]）沿用既有存储键以保持升级向后兼容；
+/// 远程代理主机按 `$_previewHistoryPrefix<computerKey>.host:<hostId>` 独立存储。
 class PreviewHistoryStorage {
-  PreviewHistoryStorage(this.computerKey)
-    : _lease = ComputerStorageLease(computerKey),
-      _key = '$_previewHistoryPrefix$computerKey';
+  PreviewHistoryStorage(this.computerKey, {String hostId = localHostId})
+    : hostId = _normalizePreviewHostId(hostId),
+      _lease = ComputerStorageLease(computerKey),
+      _key = _previewHistoryKey(computerKey, hostId);
 
   final String computerKey;
+  final String hostId;
   final ComputerStorageLease _lease;
   final String _key;
 

@@ -4,6 +4,7 @@ import {
   HOST_LOCAL_ID,
   MOBILE_HOSTS_PROXY_FEATURE,
   mobileComputerSummaryResultSchema,
+  mobileFeatures,
   mobileHostsMethods,
   mobileSummaryMaxItems,
   mobileSummaryMethods,
@@ -14,6 +15,8 @@ import { LocalHostMobileProxyBridge } from "./local-host-proxy-router"
 import {
   TEST_DEVICE_ID,
   buildCatalogSync,
+  connectMobileOverLan,
+  createConnectionsFixture,
   createFakeBridgePortPair,
   createFakePushRelay,
   createSidebarHostFixture,
@@ -354,5 +357,67 @@ describe("LocalHostMobileProxyBridge lifecycle, hot-swap, per-call timeout, and 
     expect(portB.mainReceived.some((m) => (m as { type?: string }).type === "proxy.close")).toBe(
       false,
     )
+  })
+
+  it("broadcasts hosts.changed immediately when MobileConnections.setHostName updates local host name", async () => {
+    const fixture = await createConnectionsFixture()
+    try {
+      const pair = createFakeBridgePortPair()
+      fixture.connections.attachRemoteHostsBridge(pair.hostPort)
+      pair.sendFromMain(buildCatalogSync([makeRemoteHost("nas-1", { name: "Home NAS" })]))
+
+      const subscribedPhone = await connectMobileOverLan({
+        lanUrl: fixture.lanUrl,
+        hostPub: fixture.hostPub,
+        phoneKey: fixture.phoneKey,
+        features: mobileFeatures,
+      })
+      const unsubscribedPhone = await connectMobileOverLan({
+        lanUrl: fixture.lanUrl,
+        hostPub: fixture.hostPub,
+        phoneKey: fixture.phoneKey,
+        features: mobileFeatures,
+      })
+      expect((await subscribedPhone.call(mobileHostsMethods.subscribe)).error).toBeUndefined()
+
+      fixture.connections.setHostName("Studio MacBook")
+      const changed = await Promise.race([
+        subscribedPhone.nextMessage(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+      ])
+      expect(changed).toMatchObject({
+        jsonrpc: "2.0",
+        method: mobileHostsMethods.changed,
+        params: {
+          defaultTargetHostId: HOST_LOCAL_ID,
+          hosts: [
+            expect.objectContaining({
+              id: HOST_LOCAL_ID,
+              name: "Studio MacBook",
+              kind: "local",
+            }),
+            expect.objectContaining({ id: "nas-1", name: "Home NAS" }),
+          ],
+        },
+      })
+
+      // 相同名称重复设置不重复广播，未订阅端也不应收到 hosts.changed
+      fixture.connections.setHostName("Studio MacBook")
+      const duplicate = await Promise.race([
+        subscribedPhone.nextMessage(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 80)),
+      ])
+      const unsubMsg = await Promise.race([
+        unsubscribedPhone.nextMessage(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 80)),
+      ])
+      expect(duplicate).toBeNull()
+      expect(unsubMsg).toBeNull()
+
+      subscribedPhone.close()
+      unsubscribedPhone.close()
+    } finally {
+      await fixture.dispose()
+    }
   })
 })

@@ -15,7 +15,7 @@ import type { RemoteNoiseSession } from "./remote-noise-client"
 import type { PortLike } from "./remote-port-bridge"
 
 /** 目录上限 64（含本机 1 台），因此远端主机目录最多携带 63 台。 */
-export const MAX_CATALOG_REMOTE_HOSTS = 63
+const MAX_CATALOG_REMOTE_HOSTS = 63
 
 const SNAPSHOT_CHANGE_METHODS: ReadonlySet<string> = new Set([
   "sidebar.changed",

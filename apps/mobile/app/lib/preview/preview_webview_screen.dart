@@ -7,6 +7,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../app_theme.dart';
 import '../composer/composer_tokens.dart';
+import '../host_scoped_connection.dart';
 import '../mobile_glass.dart';
 import '../theme_colors.dart';
 import '../timeline/timeline_tokens.dart';
@@ -157,6 +158,30 @@ class _MobilePreviewWebViewScreenState
   }
 
   @override
+  void didUpdateWidget(covariant MobilePreviewWebViewScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final connectionChanged = !identical(
+      oldWidget.connection,
+      widget.connection,
+    );
+    final hostChanged =
+        hostIdOfConnection(oldWidget.connection) !=
+        hostIdOfConnection(widget.connection);
+    final initialUrlChanged = oldWidget.initialUrl != widget.initialUrl;
+    if (initialUrlChanged) {
+      final validated = normalizePreviewInput(widget.initialUrl.toString());
+      _displayUri = validated.uri ?? widget.initialUrl;
+    }
+    if (connectionChanged || hostChanged || initialUrlChanged) {
+      _recordHistoryIfEnabled(_displayUri);
+      if (connectionChanged) {
+        _watchConnectionDone();
+      }
+      unawaited(_startProxy(_displayUri));
+    }
+  }
+
+  @override
   void dispose() {
     _proxyGeneration++;
     final proxy = _proxy;
@@ -167,15 +192,19 @@ class _MobilePreviewWebViewScreenState
     super.dispose();
   }
 
+  PreviewHistoryStorage? _resolveHistoryStorage() {
+    if (widget.historyStorage case final injected?) return injected;
+    final key = widget.computerKey ?? connectionComputerKey(widget.connection);
+    if (key == null) return null;
+    return PreviewHistoryStorage(
+      key,
+      hostId: hostIdOfConnection(widget.connection),
+    );
+  }
+
   void _recordHistoryIfEnabled(Uri uri) {
     if (!widget.recordHistory) return;
-    final storage =
-        widget.historyStorage ??
-        (() {
-          final key =
-              widget.computerKey ?? connectionComputerKey(widget.connection);
-          return key == null ? null : PreviewHistoryStorage(key);
-        })();
+    final storage = _resolveHistoryStorage();
     if (storage == null) return;
     unawaited(
       storage.record(uri.toString()).catchError((Object _) => const <String>[]),
@@ -183,9 +212,10 @@ class _MobilePreviewWebViewScreenState
   }
 
   void _watchConnectionDone() {
+    final watched = widget.connection;
     unawaited(
-      widget.connection.done.whenComplete(() {
-        if (!mounted) return;
+      watched.done.whenComplete(() {
+        if (!mounted || !identical(widget.connection, watched)) return;
         setState(() {
           _proxyError = PreviewProxyError(
             kind: PreviewProxyErrorKind.disconnected,

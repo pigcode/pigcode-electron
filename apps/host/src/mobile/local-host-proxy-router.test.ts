@@ -233,14 +233,18 @@ describe("LocalHostMobileProxyBridge", () => {
       code: "HOST_UPDATE_REQUIRED",
       retryable: false,
     })
-    for (const forbidden of [
-      mobileHostsMethods.list,
-      mobileHostsMethods.subscribe,
-      mobileHostsMethods.snapshot,
-      mobileHostsMethods.rpc,
+    const forbiddenMethods = [
+      ...Object.values(mobileHostsMethods),
       "hosts.unknown",
-    ]) {
-      await expect(peer.callRemote("h-ok", forbidden, {})).rejects.toMatchObject({
+      "host.identity",
+      "host.setName",
+      "reminders.status",
+      "reminders.configure",
+      "mobile.reminders.configure",
+      "relay.saveReceipt",
+    ]
+    for (const m of forbiddenMethods) {
+      await expect(peer.callRemote("h-ok", m, {})).rejects.toMatchObject({
         code: "METHOD_NOT_AVAILABLE",
       })
     }
@@ -286,7 +290,14 @@ describe("LocalHostMobileProxyBridge", () => {
     const peer = bridge.createPeerSession({
       deviceId: TEST_DEVICE_ID,
       deviceName: "My iPhone",
-      features: ["sidebar.read", "timeline.read", MOBILE_HOSTS_PROXY_FEATURE],
+      features: [
+        "sidebar.read",
+        "timeline.read",
+        MOBILE_HOSTS_PROXY_FEATURE,
+        "reminders.status",
+        "reminders.apns",
+        "relay.saveReceipt",
+      ],
       sendNotification: (msg) => notifications.push(msg),
     })
 
@@ -294,21 +305,14 @@ describe("LocalHostMobileProxyBridge", () => {
     const second = peer.callRemote("remote-1", "thread.list", { limit: 10 })
     const third = peer.callRemote("remote-1", "custom.op", {})
     expect(pair.mainReceived).toHaveLength(1)
-    const openMsg = pair.mainReceived[0] as {
-      type: string
-      proxyId: string
-      hostId: string
-      deviceId: string
-      deviceName: string
-      features: string[]
-    }
+    const openMsg = pair.mainReceived[0] as { type: string; proxyId: string; features: string[] }
     expect(openMsg).toEqual({
       type: "proxy.open",
       proxyId: expect.any(String),
       hostId: "remote-1",
       deviceId: TEST_DEVICE_ID,
       deviceName: "My iPhone",
-      features: ["sidebar.read", "timeline.read", MOBILE_HOSTS_PROXY_FEATURE],
+      features: ["sidebar.read", "timeline.read"],
     })
 
     pair.sendFromMain({

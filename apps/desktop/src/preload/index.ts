@@ -96,6 +96,7 @@ contextBridge.exposeInMainWorld("pigcodeNative", {
       hosts: import("@pigcode/contracts").HostSummary[]
       defaults: import("@pigcode/contracts").HostDefaults
       pairing: import("@pigcode/contracts").HostOutboundPairingStatus
+      localBadgeColor?: import("@pigcode/contracts").HostBadgeColor
     }> => ipcRenderer.invoke("pigcode:hosts-state"),
     setLocalKey: (hostKey: string): Promise<void> =>
       ipcRenderer.invoke("pigcode:hosts-local-key", hostKey),

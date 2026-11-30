@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:pigcode_client/pigcode_client.dart';
 
+import '../host_scoped_connection.dart';
 import '../mobile_glass.dart';
 import '../theme_colors.dart';
 import '../timeline/timeline_tokens.dart';
@@ -84,14 +85,22 @@ class _PreviewTabState extends State<PreviewTab> {
       oldWidget.connection,
       widget.connection,
     );
-    if (oldWidget.computerKey != widget.computerKey ||
+    final hostChanged =
+        hostIdOfConnection(oldWidget.connection) !=
+        hostIdOfConnection(widget.connection);
+    final storageChanged =
+        oldWidget.computerKey != widget.computerKey ||
         oldWidget.historyStorage != widget.historyStorage ||
-        connectionChanged) {
+        connectionChanged ||
+        hostChanged;
+    if (storageChanged) {
       _historyStorage = _resolveHistoryStorage();
     }
     _timelineUrls = _readLatestTimelineUrls();
-    if (widget.active && (!_hasRequested || connectionChanged)) {
+    if (widget.active && (!_hasRequested || connectionChanged || hostChanged)) {
       unawaited(_load());
+    } else if (widget.active && storageChanged) {
+      unawaited(_reloadHistory());
     }
   }
 
@@ -104,7 +113,11 @@ class _PreviewTabState extends State<PreviewTab> {
   PreviewHistoryStorage? _resolveHistoryStorage() {
     if (widget.historyStorage case final injected?) return injected;
     final key = widget.computerKey ?? connectionComputerKey(widget.connection);
-    return key == null ? null : PreviewHistoryStorage(key);
+    if (key == null) return null;
+    return PreviewHistoryStorage(
+      key,
+      hostId: hostIdOfConnection(widget.connection),
+    );
   }
 
   List<String> _readLatestTimelineUrls() =>

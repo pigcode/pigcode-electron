@@ -72,6 +72,7 @@ interface Window {
         hosts: import("@pigcode/contracts").HostSummary[]
         defaults: import("@pigcode/contracts").HostDefaults
         pairing: import("@pigcode/contracts").HostOutboundPairingStatus
+        localBadgeColor?: import("@pigcode/contracts").HostBadgeColor
       }>
       setLocalKey(hostKey: string): Promise<void>
       startPairing(input: {

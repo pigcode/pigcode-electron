@@ -23,6 +23,7 @@ import { registerBuiltinSettingsPages } from "./builtin-settings-pages"
 import { registerBuiltinSurfaces } from "./builtin-surfaces"
 import { registerBuiltinToolRenderers, ToolRenderersScope } from "./builtin-tool-renderers"
 import { createClientPluginController } from "./client-plugins"
+import { bindNativeHosts } from "./native-hosts"
 
 /** 全局状态、连接、扩展点注册表与插件控制器在模块加载时创建一次。 */
 const store = new AppStore()
@@ -114,19 +115,7 @@ async function attach(port: MessagePort): Promise<void> {
 
 const nativeHosts = window.pigcodeNative?.hosts
 if (nativeHosts) {
-  void nativeHosts
-    .getState()
-    .then(({ hosts, defaults, pairing }) => {
-      hostPool.syncRemoteHosts(hosts, defaults)
-      hostPool.setPairingState(pairing)
-    })
-    .catch(() => undefined)
-  nativeHosts.onHostsChanged(({ hosts, defaults }) => {
-    hostPool.syncRemoteHosts(hosts, defaults)
-  })
-  nativeHosts.onPairingChanged((pairing) => {
-    hostPool.setPairingState(pairing)
-  })
+  bindNativeHosts(nativeHosts, hostPool)
 }
 
 window.addEventListener("message", (event) => {
